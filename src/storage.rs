@@ -29,13 +29,55 @@ fn write_json(path: PathBuf, value: &impl serde::Serialize) -> Result<()> {
 }
 pub fn load() -> (Settings, Vec<Translation>, Option<String>) {
     let dir = data_dir();
-    let (settings, history, warning, report) = load_from(&dir);
+    let (mut settings, history, warning, report) = load_from(&dir);
+    settings.ai_environment_key = std::env::var("ZHIPUAI_API_KEY").unwrap_or_default();
     diagnostic(report);
     (settings, history, warning)
 }
 
 fn file_report(bytes: Option<usize>, status: &str, os_error: Option<i32>) -> serde_json::Value {
     serde_json::json!({"status": status, "bytes": bytes, "os_error": os_error})
+}
+
+// The 0.1 credential array used [Tencent, Baidu, Youdao, DeepL]. Persist names
+// independently of the service picker's ordering from 0.2 onward.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NamedCredentials {
+    ai: Credential,
+    baidu: Credential,
+    deepl: Credential,
+}
+impl NamedCredentials {
+    fn read(bytes: &[u8]) -> serde_json::Result<[Credential; 3]> {
+        #[derive(serde::Deserialize)]
+        #[serde(untagged)]
+        enum File {
+            Named(NamedCredentials),
+            Legacy([Credential; 4]),
+        }
+        let mut slots = <[Credential; 3]>::default();
+        let Self { ai, baidu, deepl } = match serde_json::from_slice(bytes)? {
+            File::Named(named) => named,
+            File::Legacy([_, baidu, _, deepl]) => Self {
+                ai: Credential::default(),
+                baidu,
+                deepl,
+            },
+        };
+        slots[Provider::Ai.index()] = ai;
+        slots[Provider::Baidu.index()] = baidu;
+        slots[Provider::DeepL.index()] = deepl;
+        Ok(slots)
+    }
+
+    fn from_settings(s: &Settings) -> Self {
+        Self {
+            ai: s.credentials[Provider::Ai.index()].clone(),
+            baidu: s.credentials[Provider::Baidu.index()].clone(),
+            deepl: s.credentials[Provider::DeepL.index()].clone(),
+        }
+    }
 }
 
 fn load_from(
@@ -78,7 +120,7 @@ fn load_from(
     };
     let credentials_report = match fs::read(dir.join("credentials.dpapi")) {
         Ok(data) => match unprotect(&data) {
-            Ok(plaintext) => match serde_json::from_slice(&plaintext) {
+            Ok(plaintext) => match NamedCredentials::read(&plaintext) {
                 Ok(credentials) => {
                     settings.credentials = credentials;
                     file_report(Some(data.len()), "loaded", None)
@@ -184,13 +226,14 @@ fn save_settings_to(dir: &Path, settings: &Settings) -> Result<()> {
     match fs::read(dir.join("credentials.dpapi")) {
         Ok(encrypted) => {
             let plaintext = unprotect(&encrypted).context("无法验证现有 API 凭据，已保留原文件")?;
-            let _: [Credential; 4] = serde_json::from_slice(&plaintext)
-                .context("现有 API 凭据格式有误，已保留原文件")?;
+            NamedCredentials::read(&plaintext).context("现有 API 凭据格式有误，已保留原文件")?;
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error).context("无法读取现有 API 凭据，已保留原文件"),
     }
-    let protected = protect(&serde_json::to_vec(&settings.credentials)?)?;
+    let protected = protect(&serde_json::to_vec(&NamedCredentials::from_settings(
+        settings,
+    ))?)?;
     fs::create_dir_all(&dir)?;
     fs::write(dir.join("credentials.dpapi.tmp"), protected)?;
     fs::rename(
@@ -202,17 +245,85 @@ fn save_settings_to(dir: &Path, settings: &Settings) -> Result<()> {
 pub fn save_history(history: &[Translation]) -> Result<()> {
     write_json(data_dir().join("history.json"), &history)
 }
+
+pub fn save_history_async(history: Vec<Translation>) {
+    use std::sync::{Condvar, Mutex, OnceLock};
+
+    static PENDING: OnceLock<(Mutex<Option<Vec<Translation>>>, Condvar)> = OnceLock::new();
+    let slot = PENDING.get_or_init(|| {
+        let pair = (Mutex::new(None), Condvar::new());
+        let _ = std::thread::Builder::new()
+            .name("wt-history-writer".into())
+            .spawn(|| {
+                let (lock, cv) = PENDING.get().expect("history writer initialized");
+                loop {
+                    let snapshot = {
+                        let mut guard = match lock.lock() {
+                            Ok(guard) => guard,
+                            Err(poisoned) => poisoned.into_inner(),
+                        };
+                        while guard.is_none() {
+                            guard = match cv.wait(guard) {
+                                Ok(guard) => guard,
+                                Err(poisoned) => poisoned.into_inner(),
+                            };
+                        }
+                        guard.take()
+                    };
+                    if let Some(items) = snapshot {
+                        let _ = save_history(&items);
+                    }
+                }
+            });
+        pair
+    });
+    let mut guard = match slot.0.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    *guard = Some(history);
+    slot.1.notify_one();
+}
+
 // This local trace contains provenance and response metadata, never credentials or source text.
 pub fn diagnostic(mut value: serde_json::Value) {
-    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let Ok(_guard) = LOCK.lock() else {
-        return;
-    };
+    use std::sync::{mpsc, OnceLock};
+
     value["time"] = chrono::Local::now().to_rfc3339().into();
     value["process_id"] = std::process::id().into();
     let dir = data_dir();
     value["data_directory"] = serde_json::to_value(&dir).unwrap_or_default();
-    let result = fs::create_dir_all(&dir)
+
+    static SENDER: OnceLock<Option<mpsc::Sender<(serde_json::Value, std::path::PathBuf)>>> =
+        OnceLock::new();
+    let sender = SENDER.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<(serde_json::Value, std::path::PathBuf)>();
+        std::thread::Builder::new()
+            .name("wt-diagnostic-writer".into())
+            .spawn(move || {
+                while let Ok((value, dir)) = rx.recv() {
+                    write_diagnostic_record(value, &dir);
+                }
+            })
+            .ok()
+            .map(|_| tx)
+    });
+
+    if let Some(tx) = sender {
+        if tx.send((value, dir)).is_ok() {
+            return;
+        }
+    } else {
+        write_diagnostic_record(value, &dir);
+    }
+}
+
+fn write_diagnostic_record(mut value: serde_json::Value, dir: &Path) {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let Ok(_guard) = LOCK.lock() else {
+        return;
+    };
+    let result = fs::create_dir_all(dir)
         .and_then(|_| append_diagnostic(&dir.join("translation-diagnostics.jsonl"), &value));
     if let Err(error) = result {
         value["diagnostic_write_os_error"] = error.raw_os_error().into();
@@ -381,6 +492,39 @@ mod tests {
     }
 
     #[test]
+    fn legacy_dpapi_slots_and_history_keep_their_original_identities() {
+        let profile = Profile::new();
+        fs::write(
+            profile.0.join("settings.json"),
+            br#"{"provider":"Tencent","theme":2}"#,
+        )
+        .unwrap();
+        let slots: [Credential; 4] = std::array::from_fn(|i| Credential {
+            id: format!("id{i}"),
+            key: format!("key{i}"),
+        });
+        fs::write(
+            profile.0.join("credentials.dpapi"),
+            protect(&serde_json::to_vec(&slots).unwrap()).unwrap(),
+        )
+        .unwrap();
+        let history = br#"[{"source":"x","target":"y","from":"en","to":"zh","provider":"Youdao","elapsed_ms":10,"created":"2026"}]"#;
+        fs::write(profile.0.join("history.json"), history).unwrap();
+        let (mut s, h, warning, _) = load_from(&profile.0);
+        assert!(warning.is_none());
+        assert_eq!((s.provider, s.theme), (Provider::DeepL, 2));
+        assert_eq!(h[0].provider, Provider::ArchivedYoudao);
+        assert_eq!(s.credentials[Provider::Baidu.index()].key, "key1");
+        assert_eq!(s.credentials[Provider::DeepL.index()].key, "key3");
+        assert!(s.credentials[Provider::Ai.index()].key.is_empty());
+        s.credentials[Provider::Ai.index()].key = "new-key".to_owned();
+        save_settings_to(&profile.0, &s).unwrap();
+        let (reloaded, _, warning, _) = load_from(&profile.0);
+        assert!(warning.is_none());
+        assert!(reloaded.credentials == s.credentials);
+    }
+
+    #[test]
     fn credential_read_failure_blocks_saving_and_preserves_existing_settings() {
         let profile = Profile::new();
         let original_settings = b"{}";
@@ -408,8 +552,10 @@ mod tests {
         assert_eq!(report["credentials_file"]["status"], "invalid_json");
         assert!(save_settings_to(&profile.0, &Settings::default()).is_err());
         assert_eq!(fs::read(&path).unwrap(), original);
-        let valid =
-            protect(&serde_json::to_vec(&Settings::default().credentials).unwrap()).unwrap();
+        let valid = protect(
+            &serde_json::to_vec(&NamedCredentials::from_settings(&Settings::default())).unwrap(),
+        )
+        .unwrap();
         fs::write(&path, valid).unwrap();
         let (_, _, warning, _) = load_from(&profile.0);
         assert!(warning.is_none());

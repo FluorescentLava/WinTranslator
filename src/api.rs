@@ -4,11 +4,10 @@ use crate::{
     routing::{self, Failure, FailureKind},
     storage,
 };
-use hmac::{Hmac, Mac};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     sync::{Mutex, OnceLock},
     time::{Duration, Instant},
 };
@@ -25,7 +24,7 @@ fn client() -> &'static reqwest::blocking::Client {
             .connect_timeout(Duration::from_millis(900))
             .timeout(Duration::from_secs(3))
             .pool_idle_timeout(Duration::from_secs(90))
-            .user_agent("TranslationTool/0.1")
+            .user_agent(concat!("WinTranslater/", env!("CARGO_PKG_VERSION")))
             .build()
             .expect("HTTP client initialization failed")
     })
@@ -58,7 +57,7 @@ fn send(request: reqwest::blocking::RequestBuilder, timeout: Duration) -> Result
     })
 }
 
-fn http_failure(status: u16) -> Failure {
+pub(crate) fn http_failure(status: u16) -> Failure {
     let (kind, message) = match status {
         402 | 456 => (FailureKind::Quota, "服务免费额度已用完"),
         429 => (FailureKind::RateLimited, "服务请求过于频繁"),
@@ -92,20 +91,6 @@ fn provider_failure(provider: Provider, code: &str, message: &str) -> Failure {
         }
         Provider::MyMemory if code.starts_with('5') => FailureKind::Transient,
         Provider::MyMemory => FailureKind::InvalidRequest,
-        Provider::Tencent if lower.contains("requestlimit") => FailureKind::RateLimited,
-        Provider::Tencent
-            if lower.contains("limitexceeded")
-                || lower.contains("balance")
-                || lower.contains("resourceunavailable") =>
-        {
-            FailureKind::Quota
-        }
-        Provider::Tencent if lower.contains("authfailure") => FailureKind::Auth,
-        Provider::Youdao if code == "401" => FailureKind::Quota,
-        Provider::Youdao if matches!(code, "411" | "412") => FailureKind::RateLimited,
-        Provider::Youdao if matches!(code, "108" | "110" | "111" | "202" | "203") => {
-            FailureKind::Auth
-        }
         _ => FailureKind::Transient,
     };
     storage::diagnostic(json!({
@@ -116,38 +101,6 @@ fn provider_failure(provider: Provider, code: &str, message: &str) -> Failure {
 fn digest(data: impl AsRef<[u8]>) -> String {
     hex::encode(Sha256::digest(data))
 }
-fn hmac(key: &[u8], data: &str) -> Vec<u8> {
-    let mut mac = Hmac::<Sha256>::new_from_slice(key).unwrap();
-    mac.update(data.as_bytes());
-    mac.finalize().into_bytes().to_vec()
-}
-pub fn tencent_authorization(
-    secret_id: &str,
-    secret_key: &str,
-    payload: &str,
-    timestamp: i64,
-) -> String {
-    let date = chrono::DateTime::from_timestamp(timestamp, 0)
-        .unwrap()
-        .format("%Y-%m-%d")
-        .to_string();
-    let canonical = format!(
-        "POST\n/\n\ncontent-type:application/json; charset=utf-8\nhost:tmt.tencentcloudapi.com\n\ncontent-type;host\n{}",
-        digest(payload)
-    );
-    let scope = format!("{date}/tmt/tc3_request");
-    let to_sign = format!(
-        "TC3-HMAC-SHA256\n{timestamp}\n{scope}\n{}",
-        digest(canonical)
-    );
-    let date_key = hmac(format!("TC3{secret_key}").as_bytes(), &date);
-    let service_key = hmac(&date_key, "tmt");
-    let signing_key = hmac(&service_key, "tc3_request");
-    format!(
-        "TC3-HMAC-SHA256 Credential={secret_id}/{scope}, SignedHeaders=content-type;host, Signature={}",
-        hex::encode(hmac(&signing_key, &to_sign))
-    )
-}
 fn mapped<'a>(provider: Provider, code: &'a str) -> &'a str {
     match (provider, code) {
         (Provider::Baidu, "ja") => "jp",
@@ -155,21 +108,7 @@ fn mapped<'a>(provider: Provider, code: &'a str) -> &'a str {
         (Provider::Baidu, "fr") => "fra",
         (Provider::Baidu, "es") => "spa",
         (Provider::Baidu, "ar") => "ara",
-        (Provider::Youdao, "zh") => "zh-CHS",
         _ => code,
-    }
-}
-pub fn youdao_input(text: &str) -> String {
-    let chars: Vec<char> = text.chars().collect();
-    if chars.len() <= 20 {
-        text.to_owned()
-    } else {
-        format!(
-            "{}{}{}",
-            chars[..10].iter().collect::<String>(),
-            chars.len(),
-            chars[chars.len() - 10..].iter().collect::<String>()
-        )
     }
 }
 fn online(
@@ -198,38 +137,6 @@ fn online(
         json!({"event":"online_attempt", "provider":p, "from":from, "to":to, "characters":text.chars().count()}),
     );
     let (translated, detected) = match p {
-        Provider::Tencent => {
-            let payload = json!({"SourceText": text, "Source": from, "Target": to, "ProjectId": 0})
-                .to_string();
-            let auth = tencent_authorization(cred.id.trim(), cred.key.trim(), &payload, timestamp);
-            let value = send(
-                client()
-                    .post("https://tmt.tencentcloudapi.com")
-                    .header("Content-Type", "application/json; charset=utf-8")
-                    .header("Authorization", auth)
-                    .header("X-TC-Action", "TextTranslate")
-                    .header("X-TC-Version", "2018-03-21")
-                    .header("X-TC-Timestamp", timestamp.to_string())
-                    .header("X-TC-Region", &settings.region)
-                    .body(payload),
-                timeout,
-            )?;
-            let r = &value["Response"];
-            if let Some(code) = r["Error"]["Code"].as_str() {
-                return Err(provider_failure(
-                    p,
-                    code,
-                    r["Error"]["Message"].as_str().unwrap_or("请求失败"),
-                ));
-            }
-            storage::diagnostic(
-                json!({"event":"provider_response", "provider":p, "parsed_field":"Response.TargetText", "target_characters":r["TargetText"].as_str().unwrap_or("").chars().count(), "request_id":r["RequestId"].as_str()}),
-            );
-            (
-                r["TargetText"].as_str().unwrap_or("").to_owned(),
-                r["Source"].as_str().unwrap_or(from).to_owned(),
-            )
-        }
         Provider::Baidu => {
             let salt = chrono::Utc::now()
                 .timestamp_nanos_opt()
@@ -272,51 +179,6 @@ fn online(
                 value["from"].as_str().unwrap_or(from).to_owned(),
             )
         }
-        Provider::Youdao => {
-            let salt = chrono::Utc::now()
-                .timestamp_nanos_opt()
-                .unwrap_or(timestamp)
-                .to_string();
-            let curtime = timestamp.to_string();
-            let sign = digest(format!(
-                "{}{}{salt}{curtime}{}",
-                cred.id.trim(),
-                youdao_input(text),
-                cred.key.trim()
-            ));
-            let value = send(
-                client().post("https://openapi.youdao.com/api").form(&[
-                    ("q", text),
-                    ("from", mapped(p, from)),
-                    ("to", mapped(p, to)),
-                    ("appKey", cred.id.trim()),
-                    ("salt", &salt),
-                    ("sign", &sign),
-                    ("signType", "v3"),
-                    ("curtime", &curtime),
-                ]),
-                timeout,
-            )?;
-            if value["errorCode"].as_str() != Some("0") {
-                return Err(provider_failure(
-                    p,
-                    value["errorCode"].as_str().unwrap_or("unknown"),
-                    "请求失败",
-                ));
-            }
-            (
-                value["translation"]
-                    .as_array()
-                    .map(|v| {
-                        v.iter()
-                            .filter_map(Value::as_str)
-                            .collect::<Vec<_>>()
-                            .join("\n")
-                    })
-                    .unwrap_or_default(),
-                from.into(),
-            )
-        }
         Provider::DeepL => {
             let base = settings
                 .effective_deepl_plan()
@@ -357,11 +219,11 @@ fn online(
                     "免密钥试用单次限 450 个 UTF-8 字节",
                 ));
             }
-            let actual = if from == "auto" { detect(text) } else { from };
+            let source = if from == "auto" { "autodetect" } else { from };
             let value = send(
                 client()
                     .get("https://api.mymemory.translated.net/get")
-                    .query(&[("q", text), ("langpair", &format!("{actual}|{to}"))]),
+                    .query(&[("q", text), ("langpair", &format!("{source}|{to}"))]),
                 timeout,
             )?;
             if value["responseStatus"].as_i64() != Some(200) {
@@ -378,17 +240,80 @@ fn online(
                         .unwrap_or(""),
                 )
                 .into_owned(),
-                actual.into(),
+                value["responseData"]["detectedLanguage"]
+                    .as_str()
+                    .unwrap_or(from)
+                    .into(),
             )
         }
-        Provider::Offline => unreachable!(),
+        _ => {
+            return Err(Failure::new(
+                FailureKind::InvalidRequest,
+                "不支持此在线服务",
+            ));
+        }
     };
     if translated.trim().is_empty() {
         return Err(Failure::new(FailureKind::Transient, "服务没有返回译文"));
     }
     Ok((translated, detected))
 }
-static CACHE: OnceLock<Mutex<HashMap<String, Translation>>> = OnceLock::new();
+const MAX_CACHE_ENTRIES: usize = 512;
+
+#[derive(Default)]
+struct SessionCache {
+    entries: HashMap<String, Translation>,
+    order: VecDeque<String>,
+}
+
+impl SessionCache {
+    fn get(&mut self, key: &str) -> Option<Translation> {
+        let value = self.entries.get(key)?.clone();
+        if let Some(pos) = self.order.iter().position(|k| k == key) {
+            self.order.remove(pos);
+            self.order.push_back(key.to_owned());
+        }
+        Some(value)
+    }
+
+    fn insert(&mut self, key: String, value: Translation) {
+        if let Some(pos) = self.order.iter().position(|k| k == &key) {
+            self.order.remove(pos);
+        }
+        self.entries.insert(key.clone(), value);
+        self.order.push_back(key);
+        while self.entries.len() > MAX_CACHE_ENTRIES {
+            if let Some(oldest) = self.order.pop_front() {
+                self.entries.remove(&oldest);
+            }
+        }
+    }
+}
+
+static CACHE: OnceLock<Mutex<SessionCache>> = OnceLock::new();
+
+fn provider_cache_key(
+    provider: Provider,
+    settings: &Settings,
+    from: &str,
+    to: &str,
+    input: &str,
+) -> String {
+    let cred = settings
+        .credentials
+        .get(provider.index())
+        .map(|c| format!("{}:{}", c.id.trim(), c.key.trim()))
+        .unwrap_or_default();
+    let plan = if provider == Provider::DeepL {
+        settings.effective_deepl_plan().name()
+    } else {
+        ""
+    };
+    format!(
+        "{provider:?}|{plan}|{}|{from}|{to}|{input}",
+        digest(cred.as_bytes())
+    )
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TextRoute {
@@ -455,57 +380,69 @@ fn choose_text_policy(
     }
 }
 
-pub fn translate_cancellable(
-    text: String,
-    from: String,
-    to: String,
-    settings: Settings,
-    cancelled: &dyn Fn() -> bool,
-) -> Result<Translation, String> {
-    translate_with_policy(text, from, to, settings, false, cancelled)
+#[derive(Default, Clone, Copy)]
+pub struct RequestOptions {
+    pub force_online_for_long_text: bool,
+    pub manual_provider: bool,
+    pub dictionary_hit: bool,
 }
 
-pub fn translate_with_policy(
+impl RequestOptions {
+    fn prefers_ai(self, input: &str, from: &str, to: &str) -> bool {
+        if self.manual_provider {
+            return false;
+        }
+        if self.dictionary_hit {
+            // English dictionaries also contain multi-word phrases. Treat those as prose;
+            // Chinese dictionary headwords can have several characters without separators.
+            return from == "en" && !routing::is_word(input);
+        }
+        !routing::is_word(input) || matches!((from, to), ("en", "zh") | ("zh", "en"))
+    }
+}
+
+pub fn translate_streaming(
     text: String,
-    from: String,
-    to: String,
+    direction: LanguageDirection,
     settings: Settings,
-    force_online_for_long_text: bool,
+    options: RequestOptions,
     cancelled: &dyn Fn() -> bool,
+    progress: &dyn Fn(crate::ai::Progress),
 ) -> Result<Translation, String> {
+    let force_online_for_long_text = options.force_online_for_long_text;
     if cancelled() {
         return Err("已取消".into());
     }
     if text.trim().is_empty() {
         return Err("请输入要翻译的文本".into());
     }
+    let (from, to) = (direction.from(), direction.to());
     if from == to {
         return Err("请选择不同的源语言和目标语言".into());
     }
     let policy = choose_text_policy(&text, settings.provider, force_online_for_long_text);
     let input = policy.input;
+    let prefer_ai = options.prefers_ai(input, from, to);
+    let ai_only = options.manual_provider && settings.provider == Provider::Ai;
+    let candidates = if ai_only {
+        vec![Provider::Ai]
+    } else {
+        routing::candidates_for(&settings, prefer_ai)
+    };
+    let preferred = candidates.first().copied().unwrap_or(settings.provider);
     let credentials_present = routing::has_credentials(&settings, settings.provider);
-    let key = policy.cache_allowed().then(|| {
-        format!(
-            "{:?}|{}|{}|{}|{}|{}|{from}|{to}|{input}",
-            settings.provider,
-            settings.region,
-            settings.deepl_free,
-            settings.effective_deepl_plan().name(),
-            settings.auto_offline,
-            digest(serde_json::to_vec(&settings.credentials).unwrap_or_default())
-        )
-    });
+    let key = policy
+        .cache_allowed()
+        .then(|| provider_cache_key(preferred, &settings, from, to, input));
     storage::diagnostic(
         json!({"event":"translation_start", "selected_provider":settings.provider, "credentials_present":credentials_present, "from":from, "to":to, "characters":policy.source.chars().count(), "input_characters":input.chars().count(), "long_text_route":match policy.route { TextRoute::Standard => "standard", TextRoute::FullLocal => "local_full_document", TextRoute::OnlinePrefix => "online_prefix" }}),
     );
     let cached = key.as_ref().and_then(|key| {
         CACHE
-            .get_or_init(|| Mutex::new(HashMap::new()))
+            .get_or_init(|| Mutex::new(SessionCache::default()))
             .lock()
             .unwrap()
             .get(key)
-            .cloned()
     });
     if let Some(mut cached) = cached {
         if cancelled() {
@@ -519,7 +456,6 @@ pub fn translate_with_policy(
         return Ok(cached);
     }
     let start = Instant::now();
-    let actual = if from == "auto" { detect(input) } else { &from };
     let mut provider = if policy.route == TextRoute::FullLocal {
         Provider::Offline
     } else {
@@ -528,24 +464,39 @@ pub fn translate_with_policy(
     let mut note = String::new();
     let (target, detected) = if provider == Provider::Offline {
         (
-            offline::translate_cancellable(input, actual, &to, cancelled)
+            offline::translate_cancellable(input, from, to, cancelled)
                 .map_err(|e| format!("离线翻译失败：{e}"))?,
-            actual.to_owned(),
+            from.to_owned(),
         )
     } else {
         let result = routing::translate_online(
             input,
-            &from,
-            &to,
+            from,
+            to,
             &settings,
+            &candidates,
             cancelled,
             |candidate, chunk, timeout| {
-                let source = if candidate == Provider::MyMemory && from == "auto" {
-                    actual
-                } else {
-                    &from
-                };
-                online(candidate, chunk, source, &to, &settings, timeout)
+                if policy.cache_allowed() && chunk == input {
+                    let chunk_key = provider_cache_key(candidate, &settings, from, to, chunk);
+                    if let Some(cached) = CACHE
+                        .get_or_init(|| Mutex::new(SessionCache::default()))
+                        .lock()
+                        .unwrap()
+                        .get(&chunk_key)
+                    {
+                        return Ok((cached.target, cached.from));
+                    }
+                }
+                if candidate == Provider::Ai {
+                    let result =
+                        crate::ai::translate(&settings, chunk, direction, cancelled, progress);
+                    if result.is_err() && !cancelled() {
+                        progress(crate::ai::Progress::Reset);
+                    }
+                    return result;
+                }
+                online(candidate, chunk, from, to, &settings, timeout)
             },
         );
         match result {
@@ -555,7 +506,7 @@ pub fn translate_with_policy(
                 (result.target, result.detected)
             }
             Err(error) if error.cancelled => return Err("已取消".into()),
-            Err(error) if settings.auto_offline => {
+            Err(error) if settings.auto_offline && !ai_only => {
                 if cancelled() {
                     return Err("已取消".into());
                 }
@@ -564,17 +515,12 @@ pub fn translate_with_policy(
                     json!({"event":"offline_fallback", "selected_provider":settings.provider, "reason":"all_free_online_unavailable"}),
                 );
                 let fallback_input = policy.fallback_input();
-                let fallback_actual = if from == "auto" {
-                    detect(fallback_input)
-                } else {
-                    &from
-                };
                 let translated =
-                    offline::translate_cancellable(fallback_input, fallback_actual, &to, cancelled)
+                    offline::translate_cancellable(fallback_input, from, to, cancelled)
                         .map_err(|e| format!("{reason}；离线翻译不可用：{e}"))?;
                 provider = Provider::Offline;
                 note = reason;
-                (translated, fallback_actual.to_owned())
+                (translated, from.to_owned())
             }
             Err(error) => return Err(error.message()),
         }
@@ -585,8 +531,12 @@ pub fn translate_with_policy(
     let translation = Translation {
         source: policy.source.into(),
         target,
-        from: detected,
-        to,
+        from: if from == "auto" {
+            detected
+        } else {
+            from.to_owned()
+        },
+        to: to.to_owned(),
         provider,
         elapsed_ms: start.elapsed().as_millis() as u64,
         created: chrono::Local::now().format("%m-%d %H:%M").to_string(),
@@ -596,17 +546,31 @@ pub fn translate_with_policy(
     storage::diagnostic(
         json!({"event":"translation_result", "selected_provider":settings.provider, "actual_provider":provider, "cache_hit":false, "elapsed_ms":translation.elapsed_ms, "target_characters":translation.target.chars().count()}),
     );
-    // Alternative online engines and offline fallbacks must not hide recovery of
-    // the preferred provider on the next translation.
-    if let Some(key) = key.filter(|_| provider == settings.provider) {
+    // Cache every successful standard online result under its actual provider
+    // key so switching or retrying avoids duplicate quota consumption, while
+    // keeping fallback results separate from preferred-provider recovery.
+    if policy.cache_allowed() && provider != Provider::Offline {
         let mut c = CACHE
-            .get_or_init(|| Mutex::new(HashMap::new()))
+            .get_or_init(|| Mutex::new(SessionCache::default()))
             .lock()
             .unwrap();
-        if c.len() >= 128 {
-            c.clear();
+        let actual_key = provider_cache_key(provider, &settings, from, &translation.to, input);
+        c.insert(actual_key, translation.clone());
+        if from == "auto" && !translation.from.is_empty() && translation.from != "auto" {
+            let detected_key = provider_cache_key(
+                provider,
+                &settings,
+                &translation.from,
+                &translation.to,
+                input,
+            );
+            c.insert(detected_key, translation.clone());
         }
-        c.insert(key, translation.clone());
+        if provider == preferred
+            && let Some(key) = key
+        {
+            c.insert(key, translation.clone());
+        }
     }
     Ok(translation)
 }
@@ -615,11 +579,69 @@ pub fn translate_with_policy(
 mod tests {
     use super::*;
     #[test]
+    fn automatic_ai_preference_distinguishes_dictionary_words_from_phrases() {
+        let known = RequestOptions {
+            dictionary_hit: true,
+            ..Default::default()
+        };
+        assert!(known.prefers_ai("all at once", "en", "zh"));
+        assert!(!known.prefers_ai("antigravity", "en", "zh"));
+        assert!(!known.prefers_ai("反重力", "zh", "en"));
+        let manual = RequestOptions {
+            manual_provider: true,
+            ..Default::default()
+        };
+        assert!(!manual.prefers_ai("Translate this sentence.", "en", "zh"));
+    }
+    #[test]
+    #[ignore = "sends two synthetic mixed-language sentences to the configured free AI service"]
+    fn configured_ai_translates_mixed_text_in_both_directions() {
+        let (mut settings, _, _) = storage::load();
+        settings.provider = Provider::Ai;
+        settings.auto_pair = true;
+        settings.from_index = 2;
+        settings.to_index = 1;
+        let mut failures = Vec::new();
+        for (text, expected, manual) in [
+            ("我把火车票保存在 Steam Deck 上了。", ("zh", "en"), true),
+            (
+                "The train stops beside a sign displaying the character 山.",
+                ("en", "zh"),
+                false,
+            ),
+        ] {
+            let direction = settings.resolve_direction(text);
+            let result = translate_streaming(
+                text.to_owned(),
+                direction,
+                settings.clone(),
+                RequestOptions {
+                    manual_provider: manual,
+                    ..Default::default()
+                },
+                &|| false,
+                &|_| {},
+            );
+            match result {
+                Ok(t)
+                    if t.provider == Provider::Ai
+                        && (t.from.as_str(), t.to.as_str()) == expected
+                        && crate::language_detection::detect(&t.target, true)
+                            == Some(expected.1) => {}
+                Ok(t) => failures.push(format!(
+                    "{expected:?}: {:?}, {}→{}",
+                    t.provider, t.from, t.to
+                )),
+                Err(error) => failures.push(format!("{expected:?}: {error}")),
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
     #[ignore = "requires locally configured credentials and a confirmed free allowance"]
     fn configured_provider_translates_through_the_free_router() {
         let provider = match std::env::var("TRANSLATION_VERIFY_PROVIDER").as_deref() {
-            Ok("Tencent") => Provider::Tencent,
-            Ok("Youdao") => Provider::Youdao,
             Ok("Baidu") => Provider::Baidu,
             Ok("DeepL") => Provider::DeepL,
             _ => panic!("set TRANSLATION_VERIFY_PROVIDER to the provider to verify"),
@@ -642,6 +664,7 @@ mod tests {
                 from,
                 to,
                 &settings,
+                &routing::candidates_for(&settings, false),
                 &|| false,
                 |candidate, chunk, timeout| {
                     if candidate != provider {
@@ -674,25 +697,6 @@ mod tests {
         }
     }
     #[test]
-    fn youdao_v3_truncates_unicode_by_characters() {
-        let input = "一二三四五六七八九十一二三四五六七八九十一二三";
-        assert_eq!(
-            youdao_input(input),
-            "一二三四五六七八九十23四五六七八九十一二三"
-        );
-        assert_eq!(youdao_input("hello"), "hello");
-    }
-    #[test]
-    fn tencent_signature_is_stable_and_payload_sensitive() {
-        let a = tencent_authorization("id", "key", "{}", 1551113065);
-        assert!(a.starts_with("TC3-HMAC-SHA256 Credential=id/2019-02-25/tmt/tc3_request"));
-        assert_eq!(a, tencent_authorization("id", "key", "{}", 1551113065));
-        assert_ne!(
-            a,
-            tencent_authorization("id", "key", "{\"x\":1}", 1551113065)
-        );
-    }
-    #[test]
     fn http_errors_keep_quota_rate_and_auth_distinct() {
         assert_eq!(http_failure(456).kind, FailureKind::Quota);
         assert_eq!(http_failure(429).kind, FailureKind::RateLimited);
@@ -701,12 +705,13 @@ mod tests {
     }
     #[test]
     fn cancelled_translation_makes_no_request() {
-        let result = translate_cancellable(
+        let result = translate_streaming(
             "sad".into(),
-            "en".into(),
-            "zh".into(),
+            Settings::default().resolve_direction("sad"),
             Settings::default(),
+            RequestOptions::default(),
             &|| true,
+            &|_| {},
         );
         assert_eq!(result.err().unwrap(), "已取消");
     }
@@ -762,6 +767,46 @@ mod tests {
         let note = policy.result_note(Provider::Offline, "在线服务失败".into());
         assert_eq!(note, LONG_FALLBACK_NOTICE);
         assert!(!note.contains("后续内容未翻译"));
+    }
+    #[test]
+    fn session_cache_evicts_least_recently_used_without_clearing_hot_entries() {
+        let mut cache = SessionCache::default();
+        let sample = |label: &str| Translation {
+            source: label.into(),
+            target: label.into(),
+            from: "en".into(),
+            to: "zh".into(),
+            provider: Provider::Ai,
+            elapsed_ms: 10,
+            created: "00-00 00:00".into(),
+            starred: false,
+            note: String::new(),
+        };
+        for i in 0..MAX_CACHE_ENTRIES {
+            cache.insert(format!("k{i}"), sample(&format!("v{i}")));
+        }
+        // Refresh k0 so k1 becomes the oldest entry.
+        assert!(cache.get("k0").is_some());
+        cache.insert("k_new".into(), sample("new"));
+        assert!(cache.get("k0").is_some());
+        assert!(cache.get("k1").is_none());
+        assert!(cache.get("k_new").is_some());
+        assert_eq!(cache.entries.len(), MAX_CACHE_ENTRIES);
+    }
+    #[test]
+    fn provider_cache_key_ignores_unrelated_provider_credentials() {
+        let mut a = Settings::default();
+        let mut b = Settings::default();
+        a.provider = Provider::Baidu;
+        b.provider = Provider::Ai;
+        a.credentials[Provider::Baidu.index()].key = "baidu-1".into();
+        b.credentials[Provider::Baidu.index()].key = "baidu-2".into();
+        a.credentials[Provider::Ai.index()].key = "ai-same".into();
+        b.credentials[Provider::Ai.index()].key = "ai-same".into();
+        assert_eq!(
+            provider_cache_key(Provider::Ai, &a, "en", "zh", "hello"),
+            provider_cache_key(Provider::Ai, &b, "en", "zh", "hello")
+        );
     }
     #[test]
     fn explicit_local_selection_keeps_full_document_even_with_online_force() {

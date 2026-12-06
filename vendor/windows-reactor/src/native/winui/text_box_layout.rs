@@ -151,7 +151,7 @@ fn compact_text(value: &str, font: f64, width: f64) -> bool {
     if value.is_empty() {
         return false;
     }
-    if value.chars().nth(1200).is_some() {
+    if value.chars().nth(240).is_some() {
         return true;
     }
     let normalized = value.replace("\r\n", "\n").replace('\r', "\n");

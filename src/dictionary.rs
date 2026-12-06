@@ -21,7 +21,7 @@ pub struct Entry {
     pub senses: Vec<Sense>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Sense {
     pub part_of_speech: String,
     // Chinese lookups store the English candidate itself here. Source Chinese
@@ -580,7 +580,7 @@ fn push_unique(items: &mut Vec<String>, value: &str) {
         items.push(value.to_owned());
     }
 }
-fn canonical_pos(value: &str) -> Option<&'static str> {
+pub(crate) fn canonical_pos(value: &str) -> Option<&'static str> {
     Some(
         match value
             .trim()

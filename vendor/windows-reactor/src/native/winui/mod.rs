@@ -34,6 +34,7 @@ mod bootstrap;
 mod caret;
 mod content_dialog;
 mod input_activation;
+mod shimmer;
 mod slide;
 mod text_box_layout;
 mod text_metrics;
@@ -172,6 +173,7 @@ pub struct WinUiRuntime {
     event_errors: Rc<RefCell<Vec<NativeWork<QueuedEventError>>>>,
     handles: HashMap<NodeId, Handle>,
     caret_overrides: HashMap<NodeId, caret::CaretState>,
+    text_shimmers: HashMap<NodeId, shimmer::Shimmer>,
     adaptive_text_scales: HashMap<NodeId, text_box_layout::AdaptiveTextScale>,
     slides: Rc<RefCell<HashMap<NodeId, slide::SlideState>>>,
     navigation_menu_layouts: HashMap<NodeId, navigation_layout::NavigationMenuLayout>,
@@ -2061,6 +2063,22 @@ impl WinUiRuntime {
                         _ => Err(RuntimeError::UnsupportedKind),
                     };
                 }
+                if *property == PropertyId::TextBlockShimmer {
+                    let (Some(Handle::TextBlock(control)), PropertyValue::Bool(dark)) =
+                        (self.handles.get(node), value)
+                    else {
+                        return Err(RuntimeError::UnsupportedKind);
+                    };
+                    if let Ok(Some(animation)) = shimmer::Shimmer::start(control, *dark) {
+                        self.text_shimmers.insert(*node, animation);
+                    } else if self.text_shimmers.remove(node).is_some() {
+                        clear_property(
+                            self.handles.get(node).unwrap(),
+                            PropertyId::TextBlockForeground,
+                        )?;
+                    }
+                    return Ok(());
+                }
                 if *property == PropertyId::TextBoxAdaptiveLargeFont {
                     let (Some(Handle::TextBox(control)), PropertyValue::F64(font)) =
                         (self.handles.get(node), value)
@@ -2159,6 +2177,13 @@ impl WinUiRuntime {
                     (result, observation)
                 });
                 result?;
+                if *property == PropertyId::TextBlockText
+                    && let PropertyValue::Str(text) = value
+                    && let Some(shimmer) = self.text_shimmers.get_mut(node)
+                    && let Some(Handle::TextBlock(control)) = self.handles.get(node)
+                {
+                    let _ = shimmer.sync_text(control, text);
+                }
                 if controlled_collection_for_property(*property).is_some()
                     && let PropertyValue::I32(value) = value
                 {
@@ -2173,6 +2198,20 @@ impl WinUiRuntime {
                 }
             }
             Command::ClearProperty { node, property } => {
+                if *property == PropertyId::TextBlockShimmer {
+                    if self.text_shimmers.remove(node).is_some()
+                        && let Some(Handle::TextBlock(control)) = self.handles.get(node)
+                    {
+                        if let Ok(full) = shimmer::plain_text(control) {
+                            let _ = control.SetText(&full);
+                        }
+                    }
+                    let handle = self
+                        .handles
+                        .get(node)
+                        .ok_or(RuntimeError::MissingNode(*node))?;
+                    return clear_property(handle, PropertyId::TextBlockForeground);
+                }
                 if *property == PropertyId::TextBoxAdaptiveLargeFont {
                     self.adaptive_text_scales.remove(node);
                     return Ok(());
@@ -3906,6 +3945,7 @@ impl NativeRuntime for WinUiRuntime {
                 Err(RuntimeError::MissingNode(node)),
             );
         }
+        self.text_shimmers.clear();
         self.adaptive_text_scales.clear();
         self.subscriptions.clear();
         self.encoded_image_nodes.borrow_mut().clear();
@@ -4383,6 +4423,7 @@ impl WinUiRuntime {
             .retain(|(subscription_node, _), _| *subscription_node != node);
         self.drop_policies.borrow_mut().remove(&node);
         self.caret_overrides.remove(&node);
+        self.text_shimmers.remove(&node);
         self.adaptive_text_scales.remove(&node);
         self.navigation_menu_layouts.remove(&node);
         self.pointer_capture.borrow_mut().remove(&node);

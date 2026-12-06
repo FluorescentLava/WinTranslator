@@ -15,8 +15,9 @@
 | ECDICT | skywind3000 及贡献者；MIT | 见 `dictionary/ECDICT-LICENSE.txt`、`dictionary/SOURCES.md`；词典 CSV 不纳入源码管理。 |
 | ort | MIT OR Apache-2.0 | 依赖版本记录于 `Cargo.lock`。 |
 | tokenizers | Apache-2.0 | 依赖版本记录于 `Cargo.lock`。 |
+| 英文维基词典 | Wiktionary 贡献者；[CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/) | 展开词条时可查询并缓存构词资料。构词栏中的「维基词典」指向所用词条的具体修订版；原资料按部件整理显示。[维基词典版权说明](https://en.wiktionary.org/wiki/Wiktionary:Copyrights)。 |
 | reqwest、serde、serde_json、arboard | MIT OR Apache-2.0 | 其他 Rust 传递依赖的版本记录于 `Cargo.lock`，遵循各自许可证。 |
 
 语言交换箭头由本项目绘制，采用本仓库的 MIT 许可证。应用图标和服务图标的来源见 `assets/icons/sources.md`、`assets/providers/sources.md`。
 
-在线服务的商标及原始图像权利属于各服务所有者。本应用是独立客户端，与百度、腾讯、有道、DeepL、MyMemory 或 Microsoft 没有隶属关系。
+智谱、百度、DeepL、MyMemory 和有道词典的商标及服务图标归各自权利人所有。旧翻译记录保留原服务的名称和图标。

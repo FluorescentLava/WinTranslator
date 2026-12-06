@@ -113,7 +113,7 @@ pub fn measure_wrapped_text_height(value: &str, font_size: f64, width: f64) -> O
         if !height.is_finite() {
             return None;
         }
-        if cache.len() == 16 {
+        if cache.len() == 64 {
             cache.pop_front();
         }
         cache.push_back((value.to_owned(), font_size.to_bits(), width.to_bits(), height));

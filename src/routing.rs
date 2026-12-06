@@ -15,6 +15,7 @@ use std::{
 pub enum FailureKind {
     Quota,
     RateLimited,
+    ModelBusy,
     Transient,
     Auth,
     InvalidRequest,
@@ -70,37 +71,61 @@ impl RouteFailure {
 }
 
 pub fn has_credentials(settings: &Settings, provider: Provider) -> bool {
-    if !provider.needs_key() {
-        return true;
+    match provider {
+        Provider::Ai => crate::ai::configured(settings),
+        Provider::Baidu | Provider::DeepL => {
+            settings.credentials.get(provider.index()).is_some_and(|c| {
+                !c.key.trim().is_empty() && (provider != Provider::Baidu || !c.id.trim().is_empty())
+            })
+        }
+        Provider::Offline | Provider::MyMemory => true,
+        _ => false,
     }
-    let Some(credential) = settings.credentials.get(provider.index()) else {
-        return false;
-    };
-    !credential.key.trim().is_empty()
-        && (provider == Provider::DeepL || !credential.id.trim().is_empty())
 }
 
-// Only explicitly free plans and verified, unexpired grants receive requests.
+/// The settings route is the order for prose. Individual words retain their dictionary path.
 pub fn candidates(settings: &Settings) -> Vec<Provider> {
-    candidates_at(settings, Utc::now())
+    candidates_for(settings, true)
 }
 
-fn candidates_at(settings: &Settings, now: DateTime<Utc>) -> Vec<Provider> {
+pub fn is_word(text: &str) -> bool {
+    let word = text.trim();
+    if word.is_empty() || word.len() > 160 {
+        return false;
+    }
+    if word.chars().all(|c| matches!(c, '\u{3400}'..='\u{9fff}')) {
+        // Chinese has no word separators. The caller can also supply a confirmed dictionary hit.
+        return word.chars().count() <= 2;
+    }
+    word.chars().any(char::is_alphabetic)
+        && word
+            .chars()
+            .all(|c| c.is_alphabetic() || matches!(c, '-' | '\'' | '’'))
+        && !word
+            .chars()
+            .any(|c| matches!(c, '\u{3400}'..='\u{9fff}' | '\u{3040}'..='\u{30ff}'))
+}
+
+pub fn candidates_for(settings: &Settings, prefer_ai: bool) -> Vec<Provider> {
     if settings.provider == Provider::Offline {
         return Vec::new();
     }
     let mut result = Vec::new();
     for provider in [
+        if prefer_ai {
+            Provider::Ai
+        } else {
+            settings.provider
+        },
         settings.provider,
         Provider::Baidu,
         Provider::DeepL,
-        Provider::Tencent,
-        Provider::Youdao,
         Provider::MyMemory,
+        Provider::Ai,
     ] {
-        if allowance(settings, provider, now).is_ok()
+        if !result.contains(&provider)
             && has_credentials(settings, provider)
-            && !result.contains(&provider)
+            && (provider == Provider::Ai || configured_allowance(settings, provider).is_ok())
         {
             result.push(provider);
         }
@@ -113,7 +138,6 @@ pub enum AllowancePeriod {
     Daily,
     Monthly,
     Lifetime,
-    Grant,
 }
 impl AllowancePeriod {
     pub fn label(self) -> &'static str {
@@ -121,7 +145,6 @@ impl AllowancePeriod {
             Self::Daily => "今日",
             Self::Monthly => "本月",
             Self::Lifetime => "总量",
-            Self::Grant => "试用",
         }
     }
 }
@@ -131,7 +154,6 @@ struct Allowance {
     characters: u64,
     period: AllowancePeriod,
     utc_offset: i32,
-    expires_at: Option<DateTime<Utc>>,
 }
 impl Allowance {
     fn disabled() -> Self {
@@ -139,48 +161,12 @@ impl Allowance {
             characters: 0,
             period: AllowancePeriod::Lifetime,
             utc_offset: 0,
-            expires_at: None,
         }
     }
-}
-
-fn allowance(
-    settings: &Settings,
-    provider: Provider,
-    now: DateTime<Utc>,
-) -> Result<Allowance, Failure> {
-    let limits = configured_allowance(settings, provider)?;
-    if limits
-        .expires_at
-        .is_some_and(|expires_at| expires_at <= now)
-    {
-        return Err(Failure::new(FailureKind::Quota, "免费试用额度已到期"));
-    }
-    Ok(limits)
 }
 
 fn configured_allowance(settings: &Settings, provider: Provider) -> Result<Allowance, Failure> {
     let disabled = |message| Failure::new(FailureKind::Quota, message);
-    if matches!(provider, Provider::Tencent | Provider::Youdao) {
-        let grant = settings
-            .free_grant(provider)
-            .ok_or_else(|| disabled("未确认免费试用额度"))?;
-        if grant.grant_id.trim().is_empty() {
-            return Err(disabled("免费试用编号未填写"));
-        }
-        if grant.quota_characters == 0 {
-            return Err(disabled("已确认的免费试用额度为 0"));
-        }
-        let expires_at = DateTime::parse_from_rfc3339(grant.expires_at.trim())
-            .map_err(|_| disabled("免费试用缺少有效到期时间（须包含时区）"))?
-            .with_timezone(&Utc);
-        return Ok(Allowance {
-            characters: grant.quota_characters,
-            period: AllowancePeriod::Grant,
-            utc_offset: 0,
-            expires_at: Some(expires_at),
-        });
-    }
     let (characters, period, utc_offset) = match provider {
         Provider::Baidu => (50_000, AllowancePeriod::Monthly, 8 * 3600),
         Provider::DeepL => match settings.effective_deepl_plan() {
@@ -195,7 +181,6 @@ fn configured_allowance(settings: &Settings, provider: Provider) -> Result<Allow
         characters,
         period,
         utc_offset,
-        expires_at: None,
     })
 }
 
@@ -215,8 +200,6 @@ struct Usage {
     blocked_kind: Option<FailureKind>,
     #[serde(default)]
     next_request_ms: i64,
-    #[serde(default)]
-    grant_credential_fingerprint: Option<String>,
 }
 
 pub struct ProviderStatus {
@@ -226,7 +209,6 @@ pub struct ProviderStatus {
     pub eligible: bool,
     pub allowance_characters: u64,
     pub allowance_period: AllowancePeriod,
-    pub expires_at: Option<DateTime<Utc>>,
     pub remaining_characters: Option<u64>,
     pub cooldown_seconds: u64,
     pub message: String,
@@ -278,9 +260,8 @@ fn status_from_ledger(
     now: DateTime<Utc>,
 ) -> Vec<ProviderStatus> {
     [
-        Provider::Tencent,
+        Provider::Ai,
         Provider::Baidu,
-        Provider::Youdao,
         Provider::DeepL,
         Provider::MyMemory,
     ]
@@ -288,7 +269,7 @@ fn status_from_ledger(
     .map(|provider| {
         let configured = has_credentials(settings, provider);
         let deepl_plan = settings.effective_deepl_plan();
-        let (limits, disabled_reason) = match allowance(settings, provider, now) {
+        let (limits, disabled_reason) = match configured_allowance(settings, provider) {
             Ok(limits) => (limits, None),
             Err(error) => (Allowance::disabled(), Some(error.message)),
         };
@@ -303,11 +284,20 @@ fn status_from_ledger(
             eligible: configured && disabled_reason.is_none(),
             allowance_characters: limits.characters,
             allowance_period: limits.period,
-            expires_at: limits.expires_at,
             remaining_characters: None,
             cooldown_seconds: 0,
             message: String::new(),
         };
+        if provider == Provider::Ai {
+            result.eligible = configured;
+            result.message = if configured {
+                "智谱 Flash · 免费模型"
+            } else {
+                "尚未配置 API 凭据"
+            }
+            .into();
+            return result;
+        }
         if !configured {
             result.message = "尚未配置 API 凭据".into();
             return result;
@@ -326,11 +316,6 @@ fn status_from_ledger(
                     .cloned()
                     .unwrap_or_else(|| Usage::new(limits, now));
                 usage.refresh(limits, now);
-                if let Err(error) = usage.bind_grant(settings, provider) {
-                    result.eligible = false;
-                    result.message = error.message;
-                    return result;
-                }
                 result.remaining_characters = Some(usage.remaining(limits));
                 result.cooldown_seconds =
                     usage.blocked_until.saturating_sub(now.timestamp()).max(0) as u64;
@@ -347,18 +332,14 @@ fn status_from_ledger(
 }
 impl Usage {
     fn new(limits: Allowance, now: DateTime<Utc>) -> Self {
-        if matches!(
-            limits.period,
-            AllowancePeriod::Lifetime | AllowancePeriod::Grant
-        ) {
+        if matches!(limits.period, AllowancePeriod::Lifetime) {
             return Self {
                 period_start: 0,
-                period_end: limits.expires_at.map_or(i64::MAX, |time| time.timestamp()),
+                period_end: i64::MAX,
                 used_characters: 0,
                 blocked_until: 0,
                 blocked_kind: None,
                 next_request_ms: 0,
-                grant_credential_fingerprint: None,
             };
         }
         let offset = FixedOffset::east_opt(limits.utc_offset).unwrap();
@@ -392,7 +373,6 @@ impl Usage {
             blocked_until: 0,
             blocked_kind: None,
             next_request_ms: 0,
-            grant_credential_fingerprint: None,
         }
     }
     fn refresh(&mut self, limits: Allowance, now: DateTime<Utc>) {
@@ -403,37 +383,6 @@ impl Usage {
         ) && now.timestamp() >= self.period_end
         {
             *self = Self::new(limits, now);
-        } else if let Some(expires_at) = limits.expires_at {
-            // Correcting a grant's quota or expiry never resets its consumption.
-            self.period_end = expires_at.timestamp();
-        }
-    }
-    fn bind_grant(&mut self, settings: &Settings, provider: Provider) -> Result<(), Failure> {
-        if !matches!(provider, Provider::Tencent | Provider::Youdao) {
-            return Ok(());
-        }
-        if !has_credentials(settings, provider) {
-            return Err(Failure::new(FailureKind::Auth, "尚未配置 API 凭据"));
-        }
-        // Keep usage across key rotation, but never apply an existing grant to
-        // another API identity. Grant IDs are unique within each provider.
-        let fingerprint = hex::encode(Sha256::digest(
-            settings.credentials[provider.index()].id.trim().as_bytes(),
-        ));
-        match &self.grant_credential_fingerprint {
-            Some(bound) if *bound != fingerprint => Err(Failure::new(
-                FailureKind::Auth,
-                "免费试用额度属于其他 API 标识，请核对账户和试用编号",
-            )),
-            Some(_) => Ok(()),
-            None if self.used_characters > 0 => Err(Failure::new(
-                FailureKind::Storage,
-                "免费试用的凭据记录缺失，已跳过在线请求",
-            )),
-            None => {
-                self.grant_credential_fingerprint = Some(fingerprint);
-                Ok(())
-            }
         }
     }
     fn remaining(&self, limits: Allowance) -> u64 {
@@ -445,12 +394,7 @@ impl Usage {
         }
         let kind = self.blocked_kind.unwrap_or(FailureKind::Transient);
         let message = match kind {
-            FailureKind::Quota
-                if matches!(
-                    limits.period,
-                    AllowancePeriod::Lifetime | AllowancePeriod::Grant
-                ) =>
-            {
+            FailureKind::Quota if matches!(limits.period, AllowancePeriod::Lifetime) => {
                 "总免费额度已用完，不会自动重置"
             }
             FailureKind::Quota => "服务额度已用完，等待下个免费周期",
@@ -479,22 +423,10 @@ impl QuotaStore {
             settings: settings.clone(),
         }
     }
-    fn allowance(&self, provider: Provider, now: DateTime<Utc>) -> Result<Allowance, Failure> {
-        allowance(&self.settings, provider, now)
+    fn allowance(&self, provider: Provider) -> Result<Allowance, Failure> {
+        configured_allowance(&self.settings, provider)
     }
     fn account(settings: &Settings, provider: Provider) -> String {
-        if matches!(provider, Provider::Tencent | Provider::Youdao) {
-            let grant_id = settings
-                .free_grant(provider)
-                .map(|grant| grant.grant_id.trim())
-                .unwrap_or_default();
-            // Quota, expiry and credentials are deliberately absent from this
-            // key: editing them must not create another copy of a free grant.
-            return format!(
-                "{provider:?}FreeGrant:{}",
-                hex::encode(Sha256::digest(grant_id.as_bytes()))
-            );
-        }
         // Hashes separate different accounts without writing API secrets to disk.
         let identity = settings
             .credentials
@@ -566,14 +498,13 @@ impl QuotaStore {
         now: DateTime<Utc>,
     ) -> Result<Reservation, Failure> {
         let count = text.chars().count() as u64;
-        let limits = self.allowance(provider, now)?;
+        let limits = self.allowance(provider)?;
         self.locked(|ledger| {
             let usage = ledger
                 .accounts
                 .entry(account.into())
                 .or_insert_with(|| Usage::new(limits, now));
             usage.refresh(limits, now);
-            usage.bind_grant(&self.settings, provider)?;
             usage.available(limits, now)?;
             let remaining = usage.remaining(limits);
             if count > remaining {
@@ -598,16 +529,13 @@ impl QuotaStore {
         reservation: &mut Reservation,
         now: DateTime<Utc>,
     ) -> Result<u64, Failure> {
-        // Revalidate before every chunk, including requests that already have a
-        // reservation: a free grant may expire during pacing or translation.
-        let limits = self.allowance(provider, now)?;
+        let limits = self.allowance(provider)?;
         self.locked(|ledger| {
             let usage = ledger
                 .accounts
                 .entry(account.into())
                 .or_insert_with(|| Usage::new(limits, now));
             usage.refresh(limits, now);
-            usage.bind_grant(&self.settings, provider)?;
             usage.available(limits, now)?;
             // A long translation can straddle a day or month boundary. Reserve
             // its unsent chunks again in the new period before sending them.
@@ -638,8 +566,6 @@ impl QuotaStore {
         failure: &Failure,
         now: DateTime<Utc>,
     ) -> Result<(), Failure> {
-        // A response can arrive after the grant expires. Still retain a quota
-        // failure so extending the configured expiry cannot revive that grant.
         let limits = configured_allowance(&self.settings, provider)?;
         self.locked(|ledger| {
             let usage = ledger
@@ -647,9 +573,7 @@ impl QuotaStore {
                 .entry(account.into())
                 .or_insert_with(|| Usage::new(limits, now));
             usage.refresh(limits, now);
-            usage.bind_grant(&self.settings, provider)?;
             let blocked_until = match failure.kind {
-                FailureKind::Quota if limits.period == AllowancePeriod::Grant => i64::MAX,
                 FailureKind::Quota => usage.period_end,
                 FailureKind::RateLimited => now
                     .timestamp()
@@ -740,6 +664,7 @@ pub fn translate_online(
     from: &str,
     to: &str,
     settings: &Settings,
+    providers: &[Provider],
     cancelled: &dyn Fn() -> bool,
     attempt: impl FnMut(Provider, &str, Duration) -> Result<(String, String), Failure>,
 ) -> Result<OnlineResult, RouteFailure> {
@@ -748,6 +673,7 @@ pub fn translate_online(
         from,
         to,
         settings,
+        providers,
         cancelled,
         attempt,
         &QuotaStore::new(storage::data_dir(), settings),
@@ -762,15 +688,16 @@ fn route_with_store(
     from: &str,
     to: &str,
     settings: &Settings,
+    providers: &[Provider],
     cancelled: &dyn Fn() -> bool,
     mut attempt: impl FnMut(Provider, &str, Duration) -> Result<(String, String), Failure>,
     store: &QuotaStore,
     now: &dyn Fn() -> DateTime<Utc>,
     diagnostic: &dyn Fn(serde_json::Value),
 ) -> Result<OnlineResult, RouteFailure> {
-    let providers = candidates_at(settings, now());
+    let preferred = providers.first().copied();
     let mut failures = Vec::new();
-    let started = Instant::now();
+    let mut conventional_elapsed = Duration::ZERO;
     let budget = online_budget(text);
     if !providers.contains(&settings.provider) {
         diagnostic(serde_json::json!({
@@ -778,64 +705,71 @@ fn route_with_store(
             "reason":if !has_credentials(settings, settings.provider) {
                 "credentials_missing"
             } else {
-                "free_plan_or_valid_grant_missing"
+                "free_plan_missing"
             }
         }));
     }
-    for provider in providers {
+    for &provider in providers {
         if cancelled() {
             return Err(RouteFailure {
                 cancelled: true,
                 failures,
             });
         }
-        if let Err(error) = request_timeout(budget, started.elapsed()) {
-            failures.push((provider, error));
-            break;
-        }
+        let started = Instant::now();
         let account = QuotaStore::account(settings, provider);
         let mut provider_failed = false;
-        let result = (|| {
-            let mut reservation = store.reserve(&account, provider, text, now())?;
-            let source_chunks = chunks(text, provider);
-            let mut parts = Vec::new();
-            let mut detected = from.to_owned();
-            for chunk in &source_chunks {
-                loop {
+        let result = if provider == Provider::Ai {
+            // The Flash model has a request rate limit, but no billable character allowance.
+            attempt(provider, text, Duration::from_secs(30))
+        } else {
+            (|| {
+                request_timeout(budget, conventional_elapsed)?;
+                let mut reservation = store.reserve(&account, provider, text, now())?;
+                let source_chunks = chunks(text, provider);
+                let mut parts = Vec::new();
+                let mut detected = from.to_owned();
+                for chunk in &source_chunks {
+                    loop {
+                        if cancelled() {
+                            return Err(Failure::cancelled());
+                        }
+                        request_timeout(budget, conventional_elapsed + started.elapsed())?;
+                        let wait_ms =
+                            store.request_slot(&account, provider, &mut reservation, now())?;
+                        if wait_ms == 0 {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(wait_ms.min(100)));
+                    }
                     if cancelled() {
                         return Err(Failure::cancelled());
                     }
-                    request_timeout(budget, started.elapsed())?;
-                    let wait_ms =
-                        store.request_slot(&account, provider, &mut reservation, now())?;
-                    if wait_ms == 0 {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(wait_ms.min(100)));
-                }
-                if cancelled() {
-                    return Err(Failure::cancelled());
-                }
-                let timeout = request_timeout(budget, started.elapsed())?;
-                let (translated, language) =
-                    attempt(provider, chunk, timeout).map_err(|failure| {
+                    let timeout =
+                        request_timeout(budget, conventional_elapsed + started.elapsed())?;
+                    let (translated, language) =
+                        attempt(provider, chunk, timeout).map_err(|failure| {
+                            provider_failed = true;
+                            failure
+                        })?;
+                    if translated.trim().is_empty() {
                         provider_failed = true;
-                        failure
-                    })?;
-                if translated.trim().is_empty() {
-                    provider_failed = true;
-                    return Err(Failure::new(FailureKind::Transient, "服务没有返回译文"));
+                        return Err(Failure::new(FailureKind::Transient, "服务没有返回译文"));
+                    }
+                    if parts.is_empty() {
+                        detected = language;
+                    }
+                    reservation.remaining_characters = reservation
+                        .remaining_characters
+                        .saturating_sub(chunk.chars().count() as u64);
+                    parts.push(translated);
                 }
-                if parts.is_empty() {
-                    detected = language;
-                }
-                reservation.remaining_characters = reservation
-                    .remaining_characters
-                    .saturating_sub(chunk.chars().count() as u64);
-                parts.push(translated);
-            }
-            Ok((join_parts(&parts, &source_chunks, to), detected))
-        })();
+                Ok((join_parts(&parts, &source_chunks, to), detected))
+            })()
+        };
+        if provider != Provider::Ai {
+            conventional_elapsed += started.elapsed();
+        }
         match result {
             Ok((target, detected)) => {
                 if cancelled() {
@@ -844,7 +778,9 @@ fn route_with_store(
                         failures,
                     });
                 }
-                let note = if provider != settings.provider {
+                let note = if preferred == Some(Provider::Ai) && provider != Provider::Ai {
+                    format!("AI 翻译暂不可用，已使用{}", provider.name())
+                } else if Some(provider) != preferred || !providers.contains(&settings.provider) {
                     format!(
                         "{}已自动切换为{}（免费在线服务）",
                         settings.provider.name(),
@@ -942,277 +878,7 @@ mod tests {
             key: "test-baidu-key".into(),
         };
         settings.credentials[Provider::DeepL.index()].key = "test-free-key".into();
-        settings.credentials[Provider::Tencent.index()] = Credential {
-            id: "test-tencent-id".into(),
-            key: "test-tencent-key".into(),
-        };
-        settings.credentials[Provider::Youdao.index()] = Credential {
-            id: "test-youdao-id".into(),
-            key: "test-youdao-key".into(),
-        };
         settings
-    }
-    fn set_grant(settings: &mut Settings, provider: Provider, grant: Option<FreeGrant>) {
-        match provider {
-            Provider::Tencent => settings.tencent_free_grant = grant,
-            Provider::Youdao => settings.youdao_free_grant = grant,
-            _ => unreachable!(),
-        }
-    }
-    fn trial_settings(provider: Provider) -> Settings {
-        let mut settings = configured(provider);
-        set_grant(
-            &mut settings,
-            provider,
-            Some(FreeGrant {
-                grant_id: "confirmed-trial-001".into(),
-                quota_characters: 6,
-                expires_at: "2027-03-01T00:00:00+08:00".into(),
-            }),
-        );
-        settings
-    }
-    #[test]
-    fn trials_require_verified_quota_id_absolute_expiry_and_credentials() {
-        let now = date("2026-11-08T12:00:00Z");
-        for provider in [Provider::Tencent, Provider::Youdao] {
-            let mut settings = trial_settings(provider);
-            assert_eq!(candidates_at(&settings, now)[0], provider);
-            let valid = settings.free_grant(provider).unwrap().clone();
-            let mut invalid = vec![None, Some(FreeGrant::default())];
-            for change in 0..6 {
-                let mut grant = valid.clone();
-                match change {
-                    0 => grant.grant_id = " ".into(),
-                    1 => grant.quota_characters = 0,
-                    2 => grant.expires_at.clear(),
-                    3 => grant.expires_at = "2027-03-01T00:00:00".into(),
-                    4 => grant.expires_at = "2026-11-08T11:59:59Z".into(),
-                    _ => grant.expires_at = "2026-11-08T12:00:00Z".into(),
-                }
-                invalid.push(Some(grant));
-            }
-            for grant in invalid {
-                set_grant(&mut settings, provider, grant);
-                assert!(!candidates_at(&settings, now).contains(&provider));
-                let store = TestStore::with_settings(&settings);
-                let account = QuotaStore::account(&settings, provider);
-                assert!(store.0.reserve(&account, provider, "x", now).is_err());
-                let status = status_from_ledger(&settings, &Ok(Ledger::default()), now);
-                let status = status
-                    .iter()
-                    .find(|status| status.provider == provider)
-                    .unwrap();
-                assert!(!status.eligible);
-                assert!(!status.message.is_empty());
-            }
-            set_grant(&mut settings, provider, Some(valid));
-            settings.credentials[provider.index()].key.clear();
-            assert!(!candidates_at(&settings, now).contains(&provider));
-            let store = TestStore::with_settings(&settings);
-            assert_eq!(
-                store
-                    .0
-                    .reserve("unconfigured", provider, "x", now)
-                    .unwrap_err()
-                    .kind,
-                FailureKind::Auth
-            );
-        }
-    }
-    #[test]
-    fn trial_expiry_is_rechecked_after_reservation_before_sending() {
-        let before = date("2026-11-08T12:00:00Z");
-        let expires = before + chrono::Duration::seconds(1);
-        for provider in [Provider::Tencent, Provider::Youdao] {
-            let mut settings = trial_settings(provider);
-            let mut grant = settings.free_grant(provider).unwrap().clone();
-            grant.expires_at = expires.to_rfc3339();
-            set_grant(&mut settings, provider, Some(grant));
-            let store = TestStore::with_settings(&settings);
-            let account = QuotaStore::account(&settings, provider);
-            let mut reservation = store
-                .0
-                .reserve(&account, provider, "hello", before)
-                .unwrap();
-            assert_eq!(
-                store
-                    .0
-                    .request_slot(&account, provider, &mut reservation, before)
-                    .unwrap(),
-                0
-            );
-            assert!(
-                store
-                    .0
-                    .request_slot(&account, provider, &mut reservation, expires)
-                    .unwrap_err()
-                    .message
-                    .contains("已到期")
-            );
-            assert!(store.0.reserve(&account, provider, "x", expires).is_err());
-        }
-    }
-    #[test]
-    fn grant_consumption_survives_settings_edits_reopen_and_credential_changes() {
-        let now = date("2026-11-30T23:59:59Z");
-        for provider in [Provider::Tencent, Provider::Youdao] {
-            let mut settings = trial_settings(provider);
-            let store = TestStore::with_settings(&settings);
-            let account = QuotaStore::account(&settings, provider);
-            store.0.reserve(&account, provider, "中🦀ab", now).unwrap();
-            let mut grant = settings.free_grant(provider).unwrap().clone();
-            grant.quota_characters = 8;
-            grant.expires_at = "2028-01-01T00:00:00Z".into();
-            set_grant(&mut settings, provider, Some(grant));
-            settings.credentials[provider.index()].key = "rotated-secret-key".into();
-            assert_eq!(QuotaStore::account(&settings, provider), account);
-            let reopened = QuotaStore::new(store.0.directory.clone(), &settings);
-            reopened
-                .reserve(&account, provider, "abcd", date("2026-12-01T00:00:00Z"))
-                .unwrap();
-            for now in [date("2026-11-01T00:00:00Z"), date("2027-01-01T00:00:00Z")] {
-                assert_eq!(
-                    reopened
-                        .reserve(&account, provider, "x", now)
-                        .unwrap_err()
-                        .kind,
-                    FailureKind::Quota
-                );
-            }
-            settings.credentials[provider.index()].id = "another-api-identity".into();
-            assert_eq!(QuotaStore::account(&settings, provider), account);
-            let other_credentials = QuotaStore::new(store.0.directory.clone(), &settings);
-            assert_eq!(
-                other_credentials
-                    .reserve(&account, provider, "x", now)
-                    .unwrap_err()
-                    .kind,
-                FailureKind::Auth
-            );
-            let bytes = fs::read(store.0.directory.join("free-api-usage.json")).unwrap();
-            let ledger: Ledger = serde_json::from_slice(&bytes).unwrap();
-            assert_eq!(ledger.accounts[&account].used_characters, 8);
-            let serialized = String::from_utf8(bytes).unwrap();
-            assert!(!serialized.contains("rotated-secret-key"));
-            assert!(!serialized.contains("test-tencent-id"));
-            assert!(!serialized.contains("test-youdao-id"));
-        }
-    }
-    #[test]
-    fn different_grants_and_providers_have_separate_finite_balances() {
-        let now = date("2026-11-08T12:00:00Z");
-        let mut settings = trial_settings(Provider::Tencent);
-        settings.youdao_free_grant = settings.tencent_free_grant.clone();
-        let store = TestStore::with_settings(&settings);
-        for provider in [Provider::Tencent, Provider::Youdao] {
-            let account = QuotaStore::account(&settings, provider);
-            store.0.reserve(&account, provider, "abcdef", now).unwrap();
-            assert_eq!(
-                store
-                    .0
-                    .reserve(&account, provider, "x", now)
-                    .unwrap_err()
-                    .kind,
-                FailureKind::Quota
-            );
-        }
-        let first = QuotaStore::account(&settings, Provider::Tencent);
-        settings.tencent_free_grant.as_mut().unwrap().grant_id =
-            "newly-verified-distinct-grant".into();
-        settings.credentials[Provider::Tencent.index()].id = "new-grant-api-identity".into();
-        let second = QuotaStore::account(&settings, Provider::Tencent);
-        assert_ne!(first, second);
-        let reopened = QuotaStore::new(store.0.directory.clone(), &settings);
-        reopened
-            .reserve(&second, Provider::Tencent, "abcdef", now)
-            .unwrap();
-        assert!(
-            reopened
-                .reserve(&second, Provider::Tencent, "x", now)
-                .is_err()
-        );
-        let ledger: Ledger = serde_json::from_slice(
-            &fs::read(store.0.directory.join("free-api-usage.json")).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(ledger.accounts[&first].used_characters, 6);
-    }
-    #[test]
-    fn upstream_trial_exhaustion_is_not_cleared_by_expiry_edits_or_month_changes() {
-        let before = date("2026-11-30T23:59:59Z");
-        for provider in [Provider::Tencent, Provider::Youdao] {
-            let mut settings = trial_settings(provider);
-            let mut grant = settings.free_grant(provider).unwrap().clone();
-            grant.expires_at = (before + chrono::Duration::seconds(1)).to_rfc3339();
-            set_grant(&mut settings, provider, Some(grant));
-            let store = TestStore::with_settings(&settings);
-            let account = QuotaStore::account(&settings, provider);
-            store.0.reserve(&account, provider, "x", before).unwrap();
-            store
-                .0
-                .record_failure(
-                    &account,
-                    provider,
-                    &Failure::new(FailureKind::Quota, "trial depleted"),
-                    before + chrono::Duration::seconds(2),
-                )
-                .unwrap();
-            let mut grant = settings.free_grant(provider).unwrap().clone();
-            grant.quota_characters = 1_000;
-            grant.expires_at = "2028-01-01T00:00:00Z".into();
-            set_grant(&mut settings, provider, Some(grant));
-            let reopened = QuotaStore::new(store.0.directory.clone(), &settings);
-            let failure = reopened
-                .reserve(&account, provider, "x", date("2027-04-01T00:00:00Z"))
-                .unwrap_err();
-            assert_eq!(failure.kind, FailureKind::Quota);
-            assert!(failure.message.contains("不会自动重置"));
-        }
-    }
-    #[test]
-    fn verified_trial_routes_then_switches_online_when_its_balance_is_insufficient() {
-        let now = date("2026-11-08T12:00:00Z");
-        for provider in [Provider::Tencent, Provider::Youdao] {
-            let settings = trial_settings(provider);
-            let store = TestStore::with_settings(&settings);
-            for expected in [provider, Provider::Baidu] {
-                let mut attempted = Vec::new();
-                let result = route_with_store(
-                    "hello",
-                    "en",
-                    "zh",
-                    &settings,
-                    &|| false,
-                    |actual, _, _| {
-                        attempted.push(actual);
-                        Ok(("你好".into(), "en".into()))
-                    },
-                    &store.0,
-                    &|| now,
-                    &|_| {},
-                )
-                .unwrap();
-                assert_eq!(attempted, vec![expected]);
-                assert_eq!(result.provider, expected);
-            }
-            let bytes = fs::read(store.0.directory.join("free-api-usage.json")).unwrap();
-            let ledger = Ok(serde_json::from_slice(&bytes).unwrap());
-            let status = status_from_ledger(&settings, &ledger, now);
-            let status = status
-                .iter()
-                .find(|status| status.provider == provider)
-                .unwrap();
-            assert!(status.eligible);
-            assert_eq!(status.allowance_period, AllowancePeriod::Grant);
-            assert_eq!(status.remaining_characters, Some(1));
-            assert_eq!(status.expires_at, Some(date("2027-02-28T16:00:00Z")));
-            assert!(status.message.contains("估算"));
-            assert_eq!(
-                fs::read(store.0.directory.join("free-api-usage.json")).unwrap(),
-                bytes
-            );
-        }
     }
     #[test]
     fn preferred_free_provider_then_other_free_services_only() {
@@ -1223,10 +889,6 @@ mod tests {
         assert_eq!(
             candidates(&configured(Provider::MyMemory)),
             vec![Provider::MyMemory, Provider::Baidu, Provider::DeepL]
-        );
-        assert_eq!(
-            candidates(&configured(Provider::Tencent)),
-            vec![Provider::Baidu, Provider::DeepL, Provider::MyMemory]
         );
         assert!(candidates(&configured(Provider::Offline)).is_empty());
         let mut paid = configured(Provider::DeepL);
@@ -1246,6 +908,45 @@ mod tests {
             vec![Provider::MyMemory]
         );
     }
+    #[test]
+    fn flash_routes_prose_first_and_keeps_manual_provider_and_offline_choices() {
+        let mut s = configured(Provider::DeepL);
+        s.credentials[Provider::Ai.index()].key = "test".into();
+        assert_eq!(candidates_for(&s, true)[0], Provider::Ai);
+        assert_eq!(candidates_for(&s, false)[0], Provider::DeepL);
+        assert!(!is_word("This is a sentence."));
+        assert!(!is_word("我今天去了公园"));
+        assert!(is_word("mother-in-law"));
+        assert!(is_word("森林"));
+        let store = TestStore::with_settings(&s);
+        let now = date("2026-12-03T06:00:00Z");
+        let mut calls = Vec::new();
+        let result = route_with_store(
+            "a short sentence",
+            "en",
+            "zh",
+            &s,
+            &candidates_for(&s, true),
+            &|| false,
+            |p, _, _| {
+                calls.push(p);
+                if p == Provider::Ai {
+                    Err(Failure::new(FailureKind::RateLimited, "test"))
+                } else {
+                    Ok(("短句".into(), "en".into()))
+                }
+            },
+            &store.0,
+            &|| now,
+            &|_| {},
+        )
+        .unwrap();
+        assert_eq!(calls, [Provider::Ai, Provider::DeepL]);
+        assert_eq!(result.provider, Provider::DeepL);
+        s.provider = Provider::Offline;
+        assert!(candidates_for(&s, true).is_empty());
+    }
+
     #[test]
     fn short_text_has_six_seconds_total_and_each_request_uses_remaining_budget() {
         let budget = online_budget("hello");
@@ -1317,9 +1018,9 @@ mod tests {
             settings.deepl_plan = plan;
             settings.deepl_free = free;
             let original_settings = serde_json::to_value(&settings).unwrap();
-            let original_candidates = candidates_at(&settings, now);
+            let original_candidates = candidates(&settings);
             let rows = status_at(&store.0.directory, &settings, now);
-            assert_eq!(rows.len(), 6);
+            assert_eq!(rows.len(), 5);
             let deepl = rows
                 .iter()
                 .filter(|row| row.provider == Provider::DeepL)
@@ -1335,7 +1036,7 @@ mod tests {
             assert_eq!(deepl[1].allowance_period, AllowancePeriod::Monthly);
             assert!(!rows.iter().any(|row| row.label == DeepLPlan::Paid.name()));
             assert_eq!(serde_json::to_value(&settings).unwrap(), original_settings);
-            assert_eq!(candidates_at(&settings, now), original_candidates);
+            assert_eq!(candidates(&settings), original_candidates);
             assert_eq!(fs::read(&path).unwrap(), original_bytes);
         }
     }
@@ -1644,6 +1345,7 @@ mod tests {
             "en",
             "zh",
             &settings,
+            &candidates_for(&settings, false),
             &|| false,
             |provider, _, _| {
                 attempted.push(provider);
@@ -1751,6 +1453,7 @@ mod tests {
             "en",
             "zh",
             &settings,
+            &candidates_for(&settings, false),
             &|| false,
             |_, _, _| panic!("a corrupt quota ledger must not issue HTTP requests"),
             &store.0,
@@ -1775,6 +1478,7 @@ mod tests {
                 "en",
                 "zh",
                 &settings,
+                &candidates_for(&settings, false),
                 &|| false,
                 |provider, _, _| {
                     if provider == Provider::Baidu {
@@ -1826,6 +1530,7 @@ mod tests {
             "en",
             "zh",
             &settings,
+            &candidates_for(&settings, false),
             &|| stop.get(),
             |_, _, _| {
                 attempts += 1;

@@ -5,6 +5,7 @@
 | 文件 | 服务 | 官方页面 | 资源 URL | 尺寸与格式 |
 | --- | --- | --- | --- | --- |
 | `tencent.png` | 腾讯翻译君 | [腾讯翻译君](https://fanyi.qq.com/) | [官方资源](https://fanyi.qq.com/favicon.ico) | 32 × 32 PNG，资源响应即为 PNG。 |
+| `zhipu.png` | 智谱开放平台 | [智谱](https://open.bigmodel.cn/) | [官方图标](https://open.bigmodel.cn/static/images/favicon.png) | 官网 PNG。 |
 | `baidu.png` | 百度翻译 | [百度翻译](https://fanyi.baidu.com/) | [官方资源](https://fanyi.baidu.com/favicon.ico) | 32 × 32 RGBA PNG，由 ICO 对应帧解码；原始文件为 `baidu-source.ico`。 |
 | `youdao.png` | 有道翻译 | [有道翻译](https://fanyi.youdao.com/) | [官方资源](https://ydlunacommon-cdn.nosdn.127.net/31cf4b56e6c0b3af668aa079de1a898c.png) | 96 × 96 PNG，官网 `rel="icon"` 声明的网易 CDN 资源。 |
 | `deepl.png` | DeepL | [DeepL](https://www.deepl.com/en) | [官方资源](https://www.deepl.com/favicon.ico) | 256 × 256 RGBA PNG，由 ICO 对应帧解码；原始文件为 `deepl-source.ico`。 |

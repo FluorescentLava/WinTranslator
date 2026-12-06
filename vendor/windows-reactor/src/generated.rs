@@ -397,6 +397,7 @@ pub mod public {
     }
     #[derive(Clone, Debug, Default, PartialEq)]
     pub struct TextBlock {
+        shimmer: Property<bool>,
         text: Property<String>,
         text_wrapping: Property<TextWrapping>,
         font_size: Property<f64>,
@@ -408,6 +409,11 @@ pub mod public {
         element_state: Option<std::rc::Rc<ElementState>>,
     }
     impl TextBlock {
+        /// Animates the foreground while enabled. `dark` selects the contrast palette.
+        pub fn shimmer(mut self, dark: Option<bool>) -> Self {
+            self.shimmer = dark.into();
+            self
+        }
         pub fn new() -> Self {
             Self::default()
         }
@@ -6503,6 +6509,7 @@ pub mod public {
                 Self::TextBlock(value) => {
                     let value = std::rc::Rc::unwrap_or_clone(value);
                     let TextBlock {
+                        shimmer,
                         text,
                         text_wrapping,
                         font_size,
@@ -6516,6 +6523,7 @@ pub mod public {
                     ElementParts {
                         kind: MountedKind::TextBlock,
                         props: MountedProps::TextBlock(std::rc::Rc::new(TextBlockMountedProps {
+                            shimmer,
                             text,
                             text_wrapping,
                             font_size,
@@ -9555,6 +9563,13 @@ impl MountedPropsExt for MountedProps {
                     match &values.text_trimming {
                         Property::Inherited => None,
                         Property::Set(value) => Some(PropertyValueRef::TextTrimming(*value)),
+                    },
+                );
+                visit(
+                    PropertyId::TextBlockShimmer,
+                    match &values.shimmer {
+                        Property::Inherited => None,
+                        Property::Set(dark) => Some(PropertyValueRef::Bool(*dark)),
                     },
                 );
                 visit(
@@ -12785,6 +12800,7 @@ pub fn slot_is_collection(slot: SlotId) -> bool {
 }
 #[derive(Clone, Debug)]
 pub(crate) struct TextBlockMountedProps {
+    shimmer: Property<bool>,
     text: Property<String>,
     text_wrapping: Property<TextWrapping>,
     font_size: Property<f64>,
@@ -14036,6 +14052,7 @@ pub enum PropertyId {
     TextBlockMaxLines,
     TextBlockTextTrimming,
     TextBlockForeground,
+    TextBlockShimmer,
     ButtonIsEnabled,
     ButtonHorizontalContentAlignment,
     ButtonVerticalContentAlignment,
@@ -14989,6 +15006,17 @@ const TEXT_BLOCK_PROPERTIES: &[PropertyDescriptor] = &[
         name: "TextTrimming",
         field: "text_trimming",
         value: "TextTrimming",
+        interface: "Microsoft.UI.Xaml.Controls.ITextBlock",
+        clearable: true,
+        feedback: None,
+        feedback_contract: None,
+        observes_feedback: false,
+    },
+    PropertyDescriptor {
+        id: PropertyId::TextBlockShimmer,
+        name: "Shimmer",
+        field: "shimmer",
+        value: "Bool",
         interface: "Microsoft.UI.Xaml.Controls.ITextBlock",
         clearable: true,
         feedback: None,

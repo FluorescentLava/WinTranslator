@@ -637,12 +637,20 @@ impl WindowHost {
         let drawing = bindings::Grid::new()?;
         let content = bindings::Grid::new()?;
         let (element, mica) = create_backdrop_element(corners)?;
+        // Keep a theme-matched base fill beneath SystemBackdropElement inside
+        // the rounded card clip so a Mica surface reset during HWND/XAML
+        // resize never drops through to black.
+        let base_fill = XamlReader::Load(
+            r#"<Border xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" Background="{ThemeResource SolidBackgroundFillColorBaseBrush}" IsHitTestVisible="False"/>"#,
+        )?
+        .cast::<UIElement>()?;
         // Draw the one-DIP theme stroke as an overlay, so adding it does not
         // reduce the application's content viewport or add internal padding.
         let stroke = XamlReader::Load(
             r#"<Border xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" BorderBrush="{ThemeResource SurfaceStrokeColorFlyoutBrush}" BorderThickness="1" CornerRadius="{ThemeResource OverlayCornerRadius}" IsHitTestVisible="False"/>"#,
         )?.cast::<UIElement>()?;
         let drawing_children = drawing.cast::<IPanel>()?.Children()?;
+        drawing_children.Append(&base_fill)?;
         drawing_children.Append(&element.cast::<UIElement>()?)?;
         drawing_children.Append(&content.cast::<UIElement>()?)?;
         drawing_children.Append(&stroke)?;
@@ -853,7 +861,8 @@ unsafe extern "system" fn transparent_window_proc(
 ) -> isize {
     unsafe {
         match message {
-            0x0083 | 0x0085 => return 0, // WM_NCCALCSIZE / WM_NCPAINT
+            0x0083 => return if wparam != 0 { 0x00C0 } else { 0 }, // WM_NCCALCSIZE: anchor bottom-right
+            0x0085 => return 0,                                      // WM_NCPAINT
             0x0086 => {
                 // Preserve WinUI input activation and Mica policy, but prevent
                 // DefWindowProc from drawing the stationary native host edge.

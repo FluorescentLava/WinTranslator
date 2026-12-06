@@ -103,17 +103,6 @@ fn move_owned_window(manager: &Manager, window: Hwnd, desktop: &Guid) -> bool {
     unsafe { (manager.table().move_window)(manager.raw(), window, desktop) >= 0 }
 }
 
-/// Convenience for an existing hidden window, before showing or focusing it.
-/// For initial WinUI construction use remember_foreground first, then the
-/// explicit move function, so automatic activation cannot replace the target.
-pub fn follow_foreground(window: usize) -> bool {
-    if window == 0 {
-        return false;
-    }
-    remember_foreground();
-    move_to_remembered_desktop(window)
-}
-
 #[derive(Default)]
 struct Remembered {
     desktop: Option<Guid>,
@@ -745,7 +734,6 @@ mod tests {
     #[test]
     fn null_window_does_not_initialize_com_or_inspect_the_desktop() {
         assert!(!move_to_remembered_desktop(0));
-        assert!(!follow_foreground(0));
     }
 
     // Compile/run independently with rustc --test; it only creates alpha-zero

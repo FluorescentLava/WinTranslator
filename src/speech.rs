@@ -12,7 +12,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Accent {
     British,
     American,
@@ -156,7 +156,11 @@ fn save_phonetics(path: &Path, value: &Phonetics) -> Result<(), String> {
 
 /// Queries real UK/US dictionary fields for one English word. Sentences and
 /// missing fields return empty strings; a cached entry also works offline.
-pub fn phonetics(text: &str, cancelled: &dyn Fn() -> bool) -> Result<Phonetics, String> {
+pub fn phonetics(
+    text: &str,
+    online: bool,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Phonetics, String> {
     if cancelled() {
         return Err("已取消".into());
     }
@@ -172,12 +176,15 @@ pub fn phonetics(text: &str, cancelled: &dyn Fn() -> bool) -> Result<Phonetics, 
             Ok(cached)
         };
     }
+    if !online {
+        return Ok(Phonetics::default());
+    }
     let client = PHONETICS_CLIENT.get_or_init(|| {
         reqwest::blocking::Client::builder()
             .connect_timeout(Duration::from_millis(900))
             .timeout(Duration::from_secs(2))
             .redirect(reqwest::redirect::Policy::limited(3))
-            .user_agent("TranslationTool/0.1")
+            .user_agent(concat!("WinTranslater/", env!("CARGO_PKG_VERSION")))
             .build()
             .expect("phonetics HTTP client initialization failed")
     });
@@ -186,10 +193,7 @@ pub fn phonetics(text: &str, cancelled: &dyn Fn() -> bool) -> Result<Phonetics, 
     }
     let mut response = client
         .get("https://dict.youdao.com/jsonapi")
-        .query(&[
-            ("q", word.as_str()),
-            ("dicts", r#"{"count":2,"dicts":[["ec","simple"]]}"#),
-        ])
+        .query(&[("q", word.as_str()), ("dicts", crate::word_details::DICTS)])
         .send()
         .map_err(|_| "音标查询连接失败或超时".to_owned())?;
     if !response.status().is_success() {
@@ -232,6 +236,7 @@ pub fn phonetics(text: &str, cancelled: &dyn Fn() -> bool) -> Result<Phonetics, 
     }
     // Disk failure should not hide valid dictionary data already received.
     let _ = save_phonetics(&path, &result);
+    crate::word_details::remember_dictionary(&word, &value);
     if cancelled() {
         return Err("已取消".into());
     }
@@ -520,24 +525,38 @@ fn valid_mp3(bytes: &[u8]) -> bool {
 fn download_audio(
     text: &str,
     accent: Accent,
-    generation: u64,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Vec<u8>, String> {
-    check_current(generation, cancelled)?;
+    check_cancelled(cancelled)?;
     let client = CLIENT.get_or_init(|| {
         reqwest::blocking::Client::builder()
             .connect_timeout(Duration::from_millis(900))
             .timeout(Duration::from_secs(3))
             .redirect(reqwest::redirect::Policy::limited(3))
-            .user_agent("TranslationTool/0.1")
+            .user_agent(concat!("WinTranslater/", env!("CARGO_PKG_VERSION")))
             .build()
             .expect("pronunciation HTTP client initialization failed")
     });
-    let mut response = client
+    let response = client
         .get("https://dict.youdao.com/dictvoice")
         .query(&[("audio", text), ("type", accent.dictionary_type())])
         .send()
         .map_err(|_| "在线发音连接失败或超时".to_owned())?;
+    read_audio(response, cancelled)
+}
+
+fn check_cancelled(cancelled: &dyn Fn() -> bool) -> Result<(), String> {
+    if cancelled() {
+        Err("已取消".into())
+    } else {
+        Ok(())
+    }
+}
+
+fn read_audio(
+    mut response: reqwest::blocking::Response,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Vec<u8>, String> {
     if !response.status().is_success() {
         return Err(format!(
             "在线发音请求失败（HTTP {}）",
@@ -563,7 +582,7 @@ fn download_audio(
     let mut bytes = Vec::new();
     let mut buffer = [0u8; 16_384];
     loop {
-        check_current(generation, cancelled)?;
+        check_cancelled(cancelled)?;
         let count = response
             .read(&mut buffer)
             .map_err(|_| "在线发音下载失败或超时".to_owned())?;
@@ -575,7 +594,7 @@ fn download_audio(
         }
         bytes.extend_from_slice(&buffer[..count]);
     }
-    check_current(generation, cancelled)?;
+    check_cancelled(cancelled)?;
     if !valid_mp3(&bytes) {
         return Err("在线发音返回了无效或不完整的 MP3".into());
     }
@@ -621,43 +640,44 @@ fn prune_cache(directory: &Path, keep: &Path, incoming: u64) -> Result<(), Strin
         Ok(())
     }
 }
+fn cached_audio(filename: &str) -> Option<PathBuf> {
+    let path = storage::data_dir().join("pronunciation").join(filename);
+    let _guard = CACHE_LOCK.lock().ok()?;
+    let meta = fs::symlink_metadata(&path).ok()?;
+    (meta.is_file()
+        && (128..=MAX_AUDIO_BYTES as u64).contains(&meta.len())
+        && fs::read(&path).is_ok_and(|bytes| valid_mp3(&bytes)))
+    .then_some(path)
+}
+
 fn audio_file(
-    text: &str,
-    accent: Accent,
-    generation: u64,
+    filename: &str,
     cancelled: &dyn Fn() -> bool,
+    download: impl FnOnce() -> Result<Vec<u8>, String>,
 ) -> Result<PathBuf, String> {
-    let directory = storage::data_dir().join("pronunciation");
-    let path = directory.join(cache_name(text, accent));
-    {
-        let _guard = CACHE_LOCK.lock().map_err(|_| "发音缓存不可用".to_owned())?;
-        if let Ok(metadata) = fs::symlink_metadata(&path) {
-            if metadata.is_file() && (128..=MAX_AUDIO_BYTES as u64).contains(&metadata.len()) {
-                if let Ok(bytes) = fs::read(&path) {
-                    if valid_mp3(&bytes) {
-                        return Ok(path);
-                    }
-                }
-            }
-            let _ = fs::remove_file(&path);
-        }
+    check_cancelled(cancelled)?;
+    if let Some(path) = cached_audio(filename) {
+        return Ok(path);
     }
-    let bytes = download_audio(text, accent, generation, cancelled)?;
-    check_current(generation, cancelled)?;
+    let bytes = download()?;
+    check_cancelled(cancelled)?;
     let _guard = CACHE_LOCK.lock().map_err(|_| "发音缓存不可用".to_owned())?;
+    let directory = storage::data_dir().join("pronunciation");
+    let path = directory.join(filename);
     fs::create_dir_all(&directory).map_err(|_| "无法创建发音缓存目录".to_owned())?;
     prune_cache(&directory, &path, bytes.len() as u64)?;
+    static SERIAL: AtomicU64 = AtomicU64::new(0);
     let temp = directory.join(format!(
-        "{}-{}-{generation}.tmp",
-        cache_name(text, accent),
-        std::process::id()
+        "{filename}-{}-{}.tmp",
+        std::process::id(),
+        SERIAL.fetch_add(1, Ordering::Relaxed)
     ));
     let result = (|| {
         let mut file = File::create(&temp).map_err(|_| "无法写入发音缓存".to_owned())?;
         file.write_all(&bytes)
             .map_err(|_| "无法写入发音缓存".to_owned())?;
         drop(file);
-        check_current(generation, cancelled)?;
+        check_cancelled(cancelled)?;
         fs::rename(&temp, &path).map_err(|_| "无法保存发音缓存".to_owned())?;
         Ok(path)
     })();
@@ -847,12 +867,7 @@ fn pronounce_local(
 ) -> Result<(), String> {
     check_current(generation, cancelled)?;
     let _apartment = ComApartment::new()?;
-    let token = local_voice(accent)?;
-    let voice: ComPtr<VoiceVTable> = create_com(&CLSID_VOICE, &IID_VOICE)?;
-    com_result(
-        unsafe { (voice.vtable().set_voice)(voice.raw, token.raw) },
-        "无法启用所选口音语音",
-    )?;
+    let voice = open_voice(accent)?;
     let text = wide(text);
     let guard;
     let queue;
@@ -888,12 +903,150 @@ fn pronounce_local(
     check_current(generation, cancelled)
 }
 
-/// Call on a background task. Returns when playback finishes or is cancelled.
-/// Dictionary audio is requested by accent and never silently truncated.
-pub fn pronounce(text: &str, accent: Accent, cancelled: &dyn Fn() -> bool) -> Result<(), String> {
+fn begin_playback(cancelled: &dyn Fn() -> bool) -> Result<u64, String> {
+    let mut current = PLAYBACK
+        .lock()
+        .map_err(|_| "音频播放状态不可用".to_owned())?;
+    // Assign the module generation only after taking the lock and checking
+    // UI cancellation, so a delayed old worker cannot invalidate a new one.
     if cancelled() {
         return Err("已取消".into());
     }
+    let generation = GENERATION.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+    close_playback(&mut current);
+    Ok(generation)
+}
+
+fn recording_file(
+    recording: &crate::word_details::Recording,
+    online: bool,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<PathBuf, String> {
+    let filename = format!(
+        "{}.mp3",
+        hex::encode(Sha256::digest(recording.url().as_bytes()))
+    );
+    audio_file(&filename, cancelled, || {
+        if !online {
+            return Err("本机没有这条例句录音".into());
+        }
+        static RECORDINGS: OnceLock<Result<reqwest::blocking::Client, reqwest::Error>> =
+            OnceLock::new();
+        let client = RECORDINGS
+            .get_or_init(|| {
+                reqwest::blocking::Client::builder()
+                    .connect_timeout(Duration::from_secs(1))
+                    .timeout(Duration::from_secs(5))
+                    .redirect(reqwest::redirect::Policy::none())
+                    .build()
+            })
+            .as_ref()
+            .map_err(|_| "无法连接例句录音服务")?;
+        let response = client
+            .get(recording.url())
+            .send()
+            .map_err(|_| "例句录音请求失败")?;
+        read_audio(response, cancelled)
+    })
+}
+
+pub fn recording_available(
+    recording: &crate::word_details::Recording,
+    online: bool,
+    cancelled: &dyn Fn() -> bool,
+) -> bool {
+    recording_file(recording, online, cancelled).is_ok() && !cancelled()
+}
+
+pub fn play_recording(
+    recording: &crate::word_details::Recording,
+    online: bool,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<(), String> {
+    let generation = begin_playback(cancelled)?;
+    let current = || cancelled() || GENERATION.load(Ordering::Acquire) != generation;
+    let path = recording_file(recording, online, &current)?;
+    play_mp3(&path, generation, cancelled)
+}
+
+fn open_voice(accent: Accent) -> Result<ComPtr<VoiceVTable>, String> {
+    let token = local_voice(accent)?;
+    let voice: ComPtr<VoiceVTable> = create_com(&CLSID_VOICE, &IID_VOICE)?;
+    com_result(
+        unsafe { (voice.vtable().set_voice)(voice.raw, token.raw) },
+        "无法启用所选口音语音",
+    )?;
+    Ok(voice)
+}
+
+fn can_request_audio(text: &str, online: bool) -> bool {
+    online
+        && !text.is_empty()
+        && !text.contains('\0')
+        && text.chars().count() <= MAX_DICTIONARY_CHARACTERS
+}
+
+pub fn available_voice(
+    text: &str,
+    accents: &[Accent],
+    online: bool,
+    cancelled: &dyn Fn() -> bool,
+) -> Option<Accent> {
+    let text = text.trim();
+    if text.is_empty() || text.contains('\0') || cancelled() {
+        return None;
+    }
+    let apartment = ComApartment::new().ok();
+    select_voice(
+        text,
+        accents,
+        online,
+        cancelled,
+        |accent| {
+            cached_audio(&cache_name(text, accent)).is_some()
+                || apartment.is_some() && open_voice(accent).is_ok()
+        },
+        |accent| {
+            audio_file(&cache_name(text, accent), cancelled, || {
+                download_audio(text, accent, cancelled)
+            })
+            .is_ok()
+        },
+    )
+}
+
+fn select_voice(
+    text: &str,
+    accents: &[Accent],
+    online: bool,
+    cancelled: &dyn Fn() -> bool,
+    local: impl Fn(Accent) -> bool,
+    fetch: impl Fn(Accent) -> bool,
+) -> Option<Accent> {
+    for &accent in accents {
+        if cancelled() {
+            return None;
+        }
+        if local(accent) {
+            return (!cancelled()).then_some(accent);
+        }
+    }
+    if !can_request_audio(text, online) {
+        return None;
+    }
+    accents
+        .iter()
+        .copied()
+        .find(|&accent| !cancelled() && fetch(accent) && !cancelled())
+}
+
+/// Reads the whole text on a background task, returning when playback ends.
+pub fn pronounce(
+    text: &str,
+    accent: Accent,
+    online: bool,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<(), String> {
     let text = text.trim();
     if text.is_empty() {
         return Err("没有可朗读的英文文本".into());
@@ -901,24 +1054,12 @@ pub fn pronounce(text: &str, accent: Accent, cancelled: &dyn Fn() -> bool) -> Re
     if text.contains('\0') {
         return Err("发音文本包含不支持的字符".into());
     }
-    let generation = {
-        let mut current = PLAYBACK
-            .lock()
-            .map_err(|_| "音频播放状态不可用".to_owned())?;
-        // Assign the module generation only after taking the lock and checking
-        // UI cancellation, so a delayed old worker cannot invalidate a new one.
-        if cancelled() {
-            return Err("已取消".into());
-        }
-        let generation = GENERATION.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-        close_playback(&mut current);
-        generation
-    };
-    if text.chars().count() > MAX_DICTIONARY_CHARACTERS {
-        // Long text is read completely with a matching installed local voice.
-        return pronounce_local(text, accent, generation, cancelled);
-    }
-    let online = audio_file(text, accent, generation, cancelled).and_then(|path| {
+    let generation = begin_playback(cancelled)?;
+    let current = || cancelled() || GENERATION.load(Ordering::Acquire) != generation;
+    let online = audio_file(&cache_name(text, accent), &current, || {
+        if !can_request_audio(text, online) { return Err("无可用的词典录音".into()); }
+        download_audio(text, accent, &current)
+    }).and_then(|path| {
         check_current(generation, cancelled)?;
         storage::diagnostic(serde_json::json!({"event":"pronunciation_source", "source":"dictionary_audio", "accent":accent.locale()}));
         play_mp3(&path, generation, cancelled)
@@ -977,10 +1118,94 @@ mod tests {
         assert!(!cache_filename("../snake.mp3"));
     }
     #[test]
+    #[ignore = "requires the public dictionary audio endpoint and a temporary LINGUA_DATA_DIR"]
+    fn real_example_audio_can_be_verified_without_playing_and_reused_offline() {
+        assert!(std::env::var_os("LINGUA_DATA_DIR").is_some());
+        let source = "https://dict.youdao.com/pureaudio?docid=-1864760944601626462";
+        let recording: crate::word_details::Recording =
+            serde_json::from_value(serde_json::json!(source)).unwrap();
+        assert!(recording_available(&recording, true, &|| false));
+        assert!(recording_available(&recording, false, &|| false));
+    }
+    #[test]
     fn already_cancelled_audio_makes_no_request_and_does_not_play() {
         assert_eq!(
-            pronounce("snake", Accent::British, &|| true).err().unwrap(),
+            pronounce("snake", Accent::British, true, &|| true)
+                .err()
+                .unwrap(),
             "已取消"
+        );
+    }
+    #[test]
+    fn probes_verify_each_accent_and_never_send_documents_to_check_for_audio() {
+        use Accent::{American, British};
+        let never_fetch = |_| panic!("unexpected audio request");
+        assert_eq!(
+            select_voice(
+                "example",
+                &[British],
+                true,
+                &|| false,
+                |_| false,
+                |a| a == American
+            ),
+            None
+        );
+        assert_eq!(
+            select_voice(
+                "example",
+                &[American],
+                true,
+                &|| false,
+                |_| false,
+                |a| a == American
+            ),
+            Some(American)
+        );
+        assert_eq!(
+            select_voice(
+                "example",
+                &[American],
+                false,
+                &|| false,
+                |_| false,
+                never_fetch
+            ),
+            None
+        );
+        let document = "word ".repeat(MAX_DICTIONARY_CHARACTERS);
+        assert_eq!(
+            select_voice(
+                &document,
+                &[American, British],
+                true,
+                &|| false,
+                |a| a == British,
+                never_fetch
+            ),
+            Some(British)
+        );
+        assert_eq!(
+            select_voice(
+                &document,
+                &[American, British],
+                true,
+                &|| false,
+                |_| false,
+                never_fetch
+            ),
+            None
+        );
+        assert_eq!(
+            select_voice(
+                "example",
+                &[American],
+                true,
+                &|| true,
+                |_| panic!("cancelled"),
+                never_fetch
+            ),
+            None
         );
     }
     #[test]
@@ -1041,10 +1266,10 @@ mod tests {
         ] {
             assert!(dictionary_word(sentence).is_none());
             assert_eq!(
-                phonetics(sentence, &|| false).unwrap(),
+                phonetics(sentence, true, &|| false).unwrap(),
                 Phonetics::default()
             );
         }
-        assert_eq!(phonetics("snake", &|| true).err().unwrap(), "已取消");
+        assert_eq!(phonetics("snake", true, &|| true).err().unwrap(), "已取消");
     }
 }

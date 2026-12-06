@@ -3,10 +3,7 @@ use std::{
     cell::{Cell, RefCell},
     ffi::c_void,
     rc::Rc,
-    sync::{
-        Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-    },
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     time::{Duration, Instant},
 };
 type Hwnd = *mut c_void;
@@ -92,7 +89,6 @@ struct NotifyIcon {
 const HOTKEY_ID: i32 = 0x4854;
 const TRAY_MESSAGE: u32 = 0x8000 + 42;
 const SHOW_MESSAGE: u32 = 0x8000 + 43;
-const REFRESH_MESSAGE: u32 = 0x8000 + 44;
 const VERIFY_ACTIVATION_MESSAGE: u32 = 0x8000 + 45;
 const TASKBAR_PROGRESS_MESSAGE: u32 = 0x8000 + 46;
 const TASKBAR_PROGRESS_TIMER: usize = 0x5450_5247;
@@ -106,14 +102,13 @@ const CLIPBOARD_TIMER: usize = 0x5443_4c50;
 const CLIPBOARD_RETRY_MS: u32 = 10;
 const CLIPBOARD_RETRIES: u32 = 50;
 const FOCUS_DELAY_MS: u32 = 60;
-const RESIZE_DURATION_MS: f64 = 200.0;
+const RESIZE_DURATION_MS: f64 = 280.0;
 // A 16 ms USER timer can be rounded up to two default clock ticks. Request
 // the supported minimum and use elapsed time, rather than timer counts, below.
 const RESIZE_INTERVAL_MS: u32 = 10;
 // The visible card stays 16 DIPs from the work-area edges. The transparent
 // host reserves the same gutter on all sides for the card's moving shadow.
 pub const POPUP_SHADOW_INSET: u16 = 16;
-const POPUP_MAX_HEIGHT: f64 = 480.0;
 const CLASS_NAME: &str = "TranslationTool.Native.MessageWindow.v1";
 const APP_NAME: &str = "WinTranslater";
 const SETTINGS_TITLE: &str = "WinTranslater 设置";
@@ -145,11 +140,6 @@ impl TaskbarProgress {
         }
     }
 }
-#[derive(Clone, Copy)]
-enum TaskbarProgressSource {
-    Manual(TaskbarProgress),
-    ModelDownload,
-}
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct AppliedTaskbarProgress {
     window: Hwnd,
@@ -165,10 +155,11 @@ struct TaskbarProgressDiagnostic {
 }
 // Worker threads only publish a request and post to the UI-owned sink. They
 // never enumerate HWNDs, initialize COM, or use an apartment-bound interface.
-static TASKBAR_PROGRESS_SOURCE: Mutex<TaskbarProgressSource> =
-    Mutex::new(TaskbarProgressSource::Manual(TaskbarProgress::None));
+static TRACK_MODEL_DOWNLOAD: AtomicBool = AtomicBool::new(false);
 static TASKBAR_PROGRESS_SINK: AtomicUsize = AtomicUsize::new(0);
 static TASKBAR_PROGRESS_POSTED: AtomicBool = AtomicBool::new(false);
+// Selection workers need the popup identity after activation transfers the foreground.
+static SELECTION_POPUP_HWND: AtomicUsize = AtomicUsize::new(0);
 #[derive(Clone, Copy)]
 struct ResizeAnimation {
     window: Hwnd,
@@ -321,13 +312,12 @@ struct PendingPopupFrame {
     placement: Option<(Rect, u32)>,
     transition_key: u64,
 }
-#[derive(Clone, Copy)]
 pub enum Action {
     Show,
     PopupActivated(u64),
     PopupFocusReady(u64),
     PopupDismissed(u64),
-    TranslateSelection,
+    TranslateSelection(crate::selection::CaptureRequest, bool),
     Settings,
     Quit,
     CompositionStarted,
@@ -378,7 +368,6 @@ thread_local! {
         show_requested: false,
         hide_revision: None,
     }) };
-    static REFRESH_PENDING: Cell<bool> = const { Cell::new(false) };
     static FOCUS_RECHECKS: Cell<u8> = const { Cell::new(0) };
     static ACTIVATION_CHECK: Cell<Option<ActivationVerification>> = const { Cell::new(None) };
     static INPUT_ACTIVATION_RECOVERY: Cell<Option<u64>> = const { Cell::new(None) };
@@ -413,10 +402,10 @@ unsafe extern "system" {
     ) -> i32;
     fn GetDpiForWindow(window: Hwnd) -> u32;
     fn GetWindowRect(window: Hwnd, rect: *mut Rect) -> i32;
+    #[cfg(test)]
     fn GetClientRect(window: Hwnd, rect: *mut Rect) -> i32;
     fn IsWindowVisible(window: Hwnd) -> i32;
     fn IsWindow(window: Hwnd) -> i32;
-    fn RedrawWindow(window: Hwnd, rectangle: *const Rect, region: Hwnd, flags: u32) -> i32;
     fn SetTimer(
         window: Hwnd,
         id: usize,
@@ -582,6 +571,12 @@ unsafe extern "system" fn find(window: Hwnd, context: isize) -> i32 {
     }
 }
 fn window(name: &str) -> Option<Hwnd> {
+    if name == APP_NAME {
+        let cached = POPUP.with(Cell::get);
+        if !cached.is_null() && unsafe { IsWindow(cached) } != 0 {
+            return Some(cached);
+        }
+    }
     let mut search = Search {
         title: name,
         window: std::ptr::null_mut(),
@@ -600,51 +595,35 @@ fn request_taskbar_progress_refresh() {
         TASKBAR_PROGRESS_POSTED.store(false, Ordering::Release);
     }
 }
-fn publish_taskbar_progress(source: TaskbarProgressSource) {
-    *TASKBAR_PROGRESS_SOURCE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = source;
-    request_taskbar_progress_refresh();
-}
-/// May be called from any thread. A zero total displays indeterminate progress;
-/// all HWND and ITaskbarList3 work is dispatched to the native UI thread.
-pub fn set_taskbar_progress(completed: u64, total: u64) {
-    publish_taskbar_progress(TaskbarProgressSource::Manual(TaskbarProgress::from_bytes(
-        completed, total,
-    )));
-}
 /// Stop automatic download tracking and remove progress from the last target.
 pub fn clear_taskbar_progress() {
-    publish_taskbar_progress(TaskbarProgressSource::Manual(TaskbarProgress::None));
+    TRACK_MODEL_DOWNLOAD.store(false, Ordering::Release);
+    request_taskbar_progress_refresh();
 }
 /// Call after starting a model download or opening its settings. The native
 /// timer follows the memory-only worker snapshot even after settings closes,
 /// preserves paused progress, and clears it when downloading is cancelled,
 /// removed, completed, or fails.
 pub fn sync_model_download_taskbar_progress() {
-    publish_taskbar_progress(TaskbarProgressSource::ModelDownload);
+    TRACK_MODEL_DOWNLOAD.store(true, Ordering::Release);
+    request_taskbar_progress_refresh();
 }
 fn requested_taskbar_progress() -> TaskbarProgress {
-    let source = *TASKBAR_PROGRESS_SOURCE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    match source {
-        TaskbarProgressSource::Manual(progress) => progress,
-        TaskbarProgressSource::ModelDownload => {
-            let status = crate::model_download::status();
-            match status.phase {
-                crate::model_download::Phase::Downloading => {
-                    TaskbarProgress::from_bytes(status.downloaded, status.total)
-                }
-                crate::model_download::Phase::Pausing | crate::model_download::Phase::Paused => {
-                    TaskbarProgress::Paused {
-                        completed: status.downloaded.min(status.total),
-                        total: status.total.max(1),
-                    }
-                }
-                _ => TaskbarProgress::None,
+    if !TRACK_MODEL_DOWNLOAD.load(Ordering::Acquire) {
+        return TaskbarProgress::None;
+    }
+    let status = crate::model_download::status();
+    match status.phase {
+        crate::model_download::Phase::Downloading => {
+            TaskbarProgress::from_bytes(status.downloaded, status.total)
+        }
+        crate::model_download::Phase::Pausing | crate::model_download::Phase::Paused => {
+            TaskbarProgress::Paused {
+                completed: status.downloaded.min(status.total),
+                total: status.total.max(1),
             }
         }
+        _ => TaskbarProgress::None,
     }
 }
 fn taskbar_progress_window() -> Hwnd {
@@ -838,7 +817,7 @@ fn monitor_dpi(window: Hwnd, monitor: Hwnd) -> u32 {
         unsafe { GetDpiForWindow(window) }.max(96)
     }
 }
-fn placement(window: Hwnd) -> (i32, i32, i32, i32) {
+fn work_area_for(window: Hwnd) -> (Rect, f64) {
     let monitor = ANCHOR.with(|value| {
         if value.get().is_null() {
             value.set(mouse_monitor());
@@ -855,8 +834,25 @@ fn placement(window: Hwnd) -> (i32, i32, i32, i32) {
             bottom: 720,
         };
     }
-    let scale = f64::from(monitor_dpi(window, monitor)) / 96.0;
-    let bounds = popup_bounds(info.work, scale, SIZE.with(Cell::get));
+    let scale = if window.is_null() {
+        let (mut x, mut y) = (96, 96);
+        if unsafe { GetDpiForMonitor(monitor, 0, &mut x, &mut y) } == 0 {
+            f64::from(x.max(96)) / 96.0
+        } else {
+            f64::from(unsafe { GetDpiForSystem() }.max(96)) / 96.0
+        }
+    } else {
+        f64::from(monitor_dpi(window, monitor)) / 96.0
+    };
+    (info.work, scale)
+}
+pub fn popup_max_height() -> f64 {
+    let (work, scale) = work_area_for(POPUP.with(Cell::get));
+    popup_viewport_extent(work.bottom - work.top, scale)
+}
+fn placement(window: Hwnd) -> (i32, i32, i32, i32) {
+    let (work, scale) = work_area_for(window);
+    let bounds = popup_bounds(work, scale, SIZE.with(Cell::get));
     (
         bounds.left,
         bounds.top,
@@ -867,8 +863,7 @@ fn placement(window: Hwnd) -> (i32, i32, i32, i32) {
 fn popup_bounds(work: Rect, scale: f64, size: (f64, f64)) -> Rect {
     let inset = (f64::from(POPUP_SHADOW_INSET) * scale).round() as i32;
     let width = ((size.0 * scale).round() as i32).min((work.right - work.left - 2 * inset).max(1));
-    let height = ((size.1.min(POPUP_MAX_HEIGHT) * scale).round() as i32)
-        .min((work.bottom - work.top - 2 * inset).max(1));
+    let height = ((size.1 * scale).round() as i32).min((work.bottom - work.top - 2 * inset).max(1));
     Rect {
         left: work.right - 2 * inset - width,
         top: work.bottom - 2 * inset - height,
@@ -905,6 +900,17 @@ pub fn popup_slide_distance() -> f32 {
         .map_or_else(|| SIZE.with(Cell::get).1, |frame| frame.height);
     (height + 2.0 * f64::from(POPUP_SHADOW_INSET)).max(1.0) as f32
 }
+
+pub const POPUP_SHOW_BASE_MS: f64 = 100.0;
+pub const POPUP_HIDE_BASE_MS: f64 = 140.0 / 1.5;
+
+/// Scales show/hide slide duration proportionally above default popup height
+/// so vertical velocity stays constant instead of rushing tall cards.
+pub fn popup_slide_duration_ms(base_ms: f64, distance: f32) -> u32 {
+    let default_distance = 172.0 + 2.0 * f32::from(POPUP_SHADOW_INSET);
+    let scale = (f64::from(distance) / f64::from(default_distance)).clamp(1.0, 3.0);
+    (base_ms * scale).round() as u32
+}
 fn finish_resize(window: Hwnd) {
     unsafe {
         KillTimer(window, RESIZE_TIMER);
@@ -915,14 +921,6 @@ fn stop_resize(window: Hwnd) {
     finish_resize(window);
     PENDING_FRAME.with(|value| value.set(None));
     RESIZE_REVISION.with(|value| value.set(value.get().wrapping_add(1)));
-}
-fn request_refresh(window: Hwnd) {
-    if unsafe { IsWindowVisible(window) } != 0
-        && !REFRESH_PENDING.with(|value| value.replace(true))
-        && unsafe { PostMessageW(window, REFRESH_MESSAGE, 0, 0) } == 0
-    {
-        REFRESH_PENDING.with(|value| value.set(false));
-    }
 }
 fn set_rectangle(window: Hwnd, rectangle: Rect, flags: u32) {
     let mut current = rectangle;
@@ -938,14 +936,10 @@ fn set_rectangle(window: Hwnd, rectangle: Rect, flags: u32) {
             rectangle.top,
             rectangle.right - rectangle.left,
             rectangle.bottom - rectangle.top,
-            // The caller has already committed the corresponding XAML viewport.
-            flags | 0x0004 | 0x0010 | 0x0100 | 0x2000,
+            flags | 0x0004 | 0x0010,
         );
     }
     APPLYING_FRAME.with(|value| value.set(was_applying));
-    if RESIZE_ANIMATION.with(Cell::get).is_none() {
-        request_refresh(window);
-    }
 }
 fn target_rectangle(window: Hwnd) -> Rect {
     let (x, y, width, height) = placement(window);
@@ -1141,7 +1135,6 @@ pub fn commit_popup_frame(frame: PopupFrame) {
         if SHOW_AFTER_FRAME.with(Cell::take) {
             activate_popup(pending.window);
         }
-        request_refresh(pending.window);
     } else {
         RESIZE_ANIMATION.with(|value| {
             if let Some(mut animation) = value.get()
@@ -1150,7 +1143,13 @@ pub fn commit_popup_frame(frame: PopupFrame) {
                 // The animation keeps an absolute compositor-paced clock.
                 // Remember only the velocity of the frame actually presented,
                 // so retargeting never starts from an unacknowledged position.
-                animation.committed_progress = animation.sampled_progress;
+                if frame.progress == 0.0 && animation.committed_progress == 0.0 {
+                    // Start the timeline after frame 0's SetWindowPos/layout work
+                    // completes, so a large resize never consumes initial progress.
+                    animation.started = Instant::now();
+                } else {
+                    animation.committed_progress = animation.sampled_progress;
+                }
                 value.set(Some(animation));
             }
         });
@@ -1187,14 +1186,30 @@ fn resize_tick(window: Hwnd) {
     let scale = f64::from(animation.dpi) / 96.0;
     let bounds = frame_rectangle(animation.bounds, scale, viewport);
     let viewport = limited_viewport(bounds, scale, (viewport.width, viewport.height));
+    let finished = progress >= 1.0;
+    let mut current = animation.bounds;
+    let growing = unsafe { GetWindowRect(window, &mut current) } == 0 || bounds.top < current.top;
+    let placement = if growing {
+        if bounds != current {
+            // Grow the HWND before XAML commits frame k so the card never
+            // lays out clipped above the top edge or runs a second WM_SIZE pass.
+            set_rectangle(window, bounds, 0);
+            if RESIZE_REVISION.with(Cell::get) != animation.revision {
+                return;
+            }
+        }
+        None
+    } else {
+        (bounds != current).then_some((bounds, 0))
+    };
     queue_popup_frame(
         window,
         viewport,
         animation.to,
         animation.revision,
         eased,
-        progress >= 1.0,
-        Some((bounds, 0)),
+        finished,
+        placement,
     );
 }
 /// Size changes share a single acknowledged animation timeline.
@@ -1261,6 +1276,7 @@ fn resize_popup(window: Hwnd, first: bool, animated: bool) {
         && current.right == host.right
         && current.bottom == host.bottom
         && committed.is_some_and(|frame| frame.width == target.width);
+    let was_animating = RESIZE_ANIMATION.with(Cell::get).is_some();
     let incoming_velocity = RESIZE_ANIMATION
         .with(Cell::get)
         .map_or(0.0, |animation| animation.committed_velocity());
@@ -1282,11 +1298,13 @@ fn resize_popup(window: Hwnd, first: bool, animated: bool) {
     // Reversals start at the last committed viewport and physical rectangle.
     let from = PopupViewport::from_frame(committed.unwrap());
     let distance = target.height - from.height;
-    let initial_slope = if distance.abs() > f64::EPSILON {
-        (incoming_velocity * RESIZE_DURATION_MS / distance).clamp(0.0, 3.0)
-    } else {
-        0.0
-    };
+    let initial_slope =
+        if was_animating && incoming_velocity != 0.0 && distance.abs() > f64::EPSILON {
+            (incoming_velocity * RESIZE_DURATION_MS / distance).clamp(0.0, 3.0)
+        } else {
+            // Gentle Fluent ease-out from rest without an initial velocity jump.
+            1.0
+        };
     RESIZE_ANIMATION.with(|value| {
         value.set(Some(ResizeAnimation {
             window,
@@ -1325,7 +1343,7 @@ fn resize_popup(window: Hwnd, first: bool, animated: bool) {
             revision,
             0.0,
             false,
-            Some((bounds, 0)),
+            (bounds != current).then_some((bounds, 0)),
         );
     }
 }
@@ -1338,10 +1356,8 @@ unsafe extern "system" fn popup_proc(
     if POPUP.with(Cell::get) == window {
         if message == 0x0083 {
             // This popup has no caption or resize frame. Keep its client area
-            // equal to the whole HWND, rather than letting the overlapped
-            // presenter reintroduce top/bottom frame insets during a resize.
-            // This also applies during creation, before configure_popup runs.
-            return 0;
+            // equal to the whole HWND, anchoring preserved bits bottom-right.
+            return if wparam != 0 { 0x00C0 } else { 0 };
         }
         if message == 0x0085 {
             // WM_NCPAINT can arrive before the transparent backdrop connects.
@@ -1361,23 +1377,6 @@ unsafe extern "system" fn popup_proc(
     }
     if message == 0x0113 && wparam == CLIPBOARD_TIMER {
         flush_own_clipboard(window);
-        return 0;
-    }
-    if message == REFRESH_MESSAGE {
-        REFRESH_PENDING.with(|value| value.set(false));
-        if unsafe { IsWindowVisible(window) } != 0 && RESIZE_ANIMATION.with(Cell::get).is_none() {
-            unsafe {
-                // Invalidate once at the settled size. Let the ordinary XAML
-                // dispatcher/compositor paint; RDW_UPDATENOW | ALLCHILDREN used
-                // to synchronously repaint every intermediate client surface.
-                RedrawWindow(
-                    window,
-                    std::ptr::null(),
-                    std::ptr::null_mut(),
-                    0x0001 | 0x0020,
-                );
-            }
-        }
         return 0;
     }
     if message == 0x0113 && wparam == RESIZE_TIMER {
@@ -1408,6 +1407,14 @@ unsafe extern "system" fn popup_proc(
         MANUAL_MOVE.with(|value| value.set(false));
     }
     if (message == 0x0018 && wparam == 0) || message == 0x0082 {
+        if message == 0x0082 {
+            let _ = SELECTION_POPUP_HWND.compare_exchange(
+                window as usize,
+                0,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        }
         cancel_activation_check(window);
         SHOW_AFTER_FRAME.with(|value| value.set(false));
         stop_resize(window);
@@ -1478,6 +1485,7 @@ unsafe extern "system" fn popup_proc(
 fn attach_popup(window: Hwnd) {
     if ORIGINAL_PROC.with(Cell::get) == 0 {
         POPUP.with(|v| v.set(window));
+        SELECTION_POPUP_HWND.store(window as usize, Ordering::Release);
         ORIGINAL_PROC.with(|v| {
             v.set(unsafe { SetWindowLongPtrW(window, -4, popup_proc as *const () as isize) })
         });
@@ -1661,9 +1669,12 @@ unsafe extern "system" fn sink_proc(
         return 0;
     }
     if message == 0x0312 && wparam == HOTKEY_ID as usize {
+        let action = crate::selection::CaptureRequest::new()
+            .map(|request| Action::TranslateSelection(request, popup_is_foreground()))
+            .unwrap_or(Action::Show);
         remember_activation_source();
         crate::desktop::remember_foreground();
-        emit(Action::TranslateSelection);
+        emit(action);
         return 0;
     }
     if message == SHOW_MESSAGE {
@@ -1917,10 +1928,8 @@ pub fn wait_for_activation() -> Result<bool> {
             match action {
                 Action::Quit => return Ok(false),
                 Action::Show => return Ok(true),
-                Action::TranslateSelection => {
-                    // main captures the current foreground selection before
-                    // creating/activating the first WinUI window.
-                    PENDING_ACTION.with(|value| value.set(Some(Action::TranslateSelection)));
+                Action::TranslateSelection(..) => {
+                    PENDING_ACTION.with(|value| value.set(Some(action)));
                     return Ok(true);
                 }
                 Action::Settings => {
@@ -1946,12 +1955,12 @@ pub fn wait_for_activation() -> Result<bool> {
         }
     }
 }
-pub fn take_startup_selection_request() -> bool {
+pub fn take_startup_selection_request() -> Option<crate::selection::CaptureRequest> {
     PENDING_ACTION.with(|value| match value.take() {
-        Some(Action::TranslateSelection) => true,
+        Some(Action::TranslateSelection(request, _)) => Some(request),
         other => {
             value.set(other);
-            false
+            None
         }
     })
 }
@@ -1966,8 +1975,12 @@ pub fn configure_popup(width: f64, height: f64, transition_key: u64, animate: bo
     TRANSITION_KEY.with(|value| value.set(transition_key));
     if let Some(window) = window(APP_NAME) {
         unsafe {
+            let already_attached = ORIGINAL_PROC.with(Cell::get) != 0;
             attach_popup(window);
-            set_window_icon(window);
+            let first = !INITIALIZED.with(Cell::get);
+            if first || !already_attached {
+                set_window_icon(window);
+            }
             let style = GetWindowLongPtrW(window, -16);
             let popup_style =
                 (style & !(0x00C00000 | 0x00040000 | 0x00080000 | 0x00030000)) | 0x02000000;
@@ -1975,7 +1988,6 @@ pub fn configure_popup(width: f64, height: f64, transition_key: u64, animate: bo
             if frame_changed {
                 SetWindowLongPtrW(window, -16, popup_style);
             }
-            let first = !INITIALIZED.with(Cell::get);
             if first {
                 let round: u32 = 1; // DWMWCP_DONOTROUND: round the animated card in XAML.
                 DwmSetWindowAttribute(window, 33, &round as *const _ as _, 4);
@@ -2247,6 +2259,11 @@ pub fn popup_show_animation_is_current(revision: u64) -> bool {
 
 pub fn popup_hide_animation_is_current(revision: u64) -> bool {
     PRESENTATION.with(Cell::get).hide_is_current(revision)
+}
+
+pub fn popup_owns_foreground() -> bool {
+    let popup = SELECTION_POPUP_HWND.load(Ordering::Acquire);
+    popup != 0 && unsafe { GetForegroundWindow() } as usize == popup
 }
 
 pub fn popup_is_foreground() -> bool {
@@ -2876,6 +2893,17 @@ mod presentation_tests {
             limited_viewport(bounds, 1.5, (1600.0, 1200.0)).height,
             viewport
         );
+        // Tall popups on larger displays can expand all the way to the work-area top.
+        let tall_work = Rect {
+            left: 0,
+            top: 0,
+            right: 2560,
+            bottom: 1400,
+        };
+        let tall = popup_bounds(tall_work, 1.0, (480.0, 1368.0));
+        assert_eq!(tall.top, tall_work.top);
+        assert_eq!(tall.bottom, tall_work.bottom);
+        assert_eq!(popup_viewport_extent(tall.bottom - tall.top, 1.0), 1368.0);
     }
 
     #[test]
@@ -3397,5 +3425,34 @@ mod presentation_tests {
         let next_check = pending_activation(&mut state);
         assert!(!can_retry(check, state, check.source));
         assert!(can_retry(next_check, state, next_check.source));
+    }
+
+    #[test]
+    fn slide_duration_scales_proportionally_above_default_height() {
+        let default_distance = 172.0 + 2.0 * f32::from(POPUP_SHADOW_INSET);
+        assert_eq!(
+            popup_slide_duration_ms(POPUP_SHOW_BASE_MS, default_distance),
+            100
+        );
+        assert_eq!(
+            popup_slide_duration_ms(POPUP_SHOW_BASE_MS, default_distance * 2.0),
+            200
+        );
+        assert_eq!(
+            popup_slide_duration_ms(POPUP_SHOW_BASE_MS, default_distance * 5.0),
+            300
+        );
+        assert_eq!(
+            popup_slide_duration_ms(POPUP_HIDE_BASE_MS, default_distance),
+            93
+        );
+        assert_eq!(
+            popup_slide_duration_ms(POPUP_HIDE_BASE_MS, default_distance * 2.0),
+            187
+        );
+        assert_eq!(
+            popup_slide_duration_ms(POPUP_HIDE_BASE_MS, default_distance * 5.0),
+            280
+        );
     }
 }

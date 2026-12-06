@@ -1,6 +1,6 @@
 //! Exact Chinese word entries from Youdao's Chinese-English dictionary. This
 //! supplements the offline reverse index and caches successful results locally.
-use crate::dictionary::{Entry, LookupDirection};
+use crate::dictionary::{Entry, LookupDirection, canonical_pos};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -52,7 +52,7 @@ struct CachedSense {
 /// Only at most sixteen Han characters are sent; punctuation, spaces inside a
 /// query, mixed scripts and longer text are rejected before any network access.
 /// Cached entries remain available offline when the network lookup fails.
-pub fn lookup(text: &str, cancelled: &dyn Fn() -> bool) -> Option<Entry> {
+pub fn lookup(text: &str, online: bool, cancelled: &dyn Fn() -> bool) -> Option<Entry> {
     let query = chinese_word(text)?;
     if cancelled() {
         return None;
@@ -60,6 +60,9 @@ pub fn lookup(text: &str, cancelled: &dyn Fn() -> bool) -> Option<Entry> {
     let path = cache_path(query);
     if let Some(cached) = read_cache(&path, query, cancelled) {
         return make_entry(&cached, cancelled);
+    }
+    if !online {
+        return None;
     }
     let cached = fetch_entry(query, cancelled)?;
     let entry = make_entry(&cached, cancelled)?;
@@ -75,7 +78,7 @@ fn fetch_entry(query: &str, cancelled: &dyn Fn() -> bool) -> Option<CachedEntry>
                 .connect_timeout(Duration::from_millis(900))
                 .timeout(Duration::from_secs(2))
                 .redirect(reqwest::redirect::Policy::none())
-                .user_agent("TranslationTool/0.1")
+                .user_agent(concat!("WinTranslater/", env!("CARGO_PKG_VERSION")))
                 .build()
                 .ok()
         })
@@ -85,7 +88,7 @@ fn fetch_entry(query: &str, cancelled: &dyn Fn() -> bool) -> Option<CachedEntry>
     }
     let mut response = client
         .get("https://dict.youdao.com/jsonapi")
-        .query(&[("q", query)])
+        .query(&[("q", query), ("dicts", crate::word_details::DICTS)])
         .send()
         .ok()?;
     if cancelled()
@@ -101,6 +104,7 @@ fn fetch_entry(query: &str, cancelled: &dyn Fn() -> bool) -> Option<CachedEntry>
     if cancelled() {
         return None;
     }
+    crate::word_details::remember_dictionary(query, &value);
     parse_response(query, &value)
 }
 
@@ -249,35 +253,6 @@ fn valid_english(text: &str) -> bool {
             .all(|c| c.is_ascii_alphabetic() || matches!(c, b' ' | b'-' | b'\''))
 }
 
-fn canonical_pos(value: &str) -> Option<&'static str> {
-    Some(
-        match value
-            .trim()
-            .trim_end_matches('.')
-            .to_ascii_lowercase()
-            .as_str()
-        {
-            "a" | "adj" => "adj.",
-            "n" => "n.",
-            "v" => "v.",
-            "vt" => "vt.",
-            "vi" => "vi.",
-            "adv" | "ad" => "adv.",
-            "prep" => "prep.",
-            "pron" => "pron.",
-            "conj" => "conj.",
-            "interj" | "int" => "interj.",
-            "art" => "art.",
-            "det" => "det.",
-            "num" => "num.",
-            "aux" => "aux.",
-            "abbr" => "abbr.",
-            "modal" => "modal.",
-            _ => return None,
-        },
-    )
-}
-
 fn short_explanation(raw: &str) -> Option<String> {
     let plain = plain_text(raw)?;
     if !plain.chars().any(is_han) {
@@ -300,7 +275,7 @@ fn short_explanation(raw: &str) -> Option<String> {
     (!explanation.is_empty()).then_some(explanation)
 }
 
-fn plain_text(raw: &str) -> Option<String> {
+pub(crate) fn plain_text(raw: &str) -> Option<String> {
     if raw.len() > MAX_RAW_FIELD_BYTES || raw.chars().any(|c| c.is_control() && !c.is_whitespace())
     {
         return None;

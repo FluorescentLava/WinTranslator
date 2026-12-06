@@ -1,10 +1,12 @@
 #![windows_subsystem = "windows"]
 use windows_reactor::*;
+mod ai;
 mod api;
 mod chinese_dictionary;
 mod desktop;
 mod dictionary;
 mod input_layout;
+mod language_detection;
 mod model;
 mod model_download;
 mod native;
@@ -15,6 +17,7 @@ mod speech;
 mod spm;
 mod storage;
 mod ui;
+mod word_details;
 fn main() {
     set_process_identity();
     if std::env::args().any(|arg| arg == "--check-configuration") {
@@ -43,9 +46,9 @@ fn main() {
             return;
         }
     };
+    selection::warm_up();
     // Load and decrypt configuration before initializing WinUI window state.
     let mut initial_configuration = storage::load();
-    let mut initial_text = String::new();
     if background {
         let (settings, _, warning) = &initial_configuration;
         storage::diagnostic(serde_json::json!({
@@ -67,9 +70,6 @@ fn main() {
                 return;
             }
         }
-        if native::take_startup_selection_request() {
-            initial_text = selection::capture(&|| false).unwrap_or_default();
-        }
         // A resident process can wait for hours before its first window opens.
         initial_configuration = storage::load();
     }
@@ -77,7 +77,6 @@ fn main() {
         serde_json::json!({"event":"ui_start", "trigger":if background { "explicit_open" } else { "manual_launch" }}),
     );
     if let Err(error) = App::run_component::<ui::Translator>(ui::WindowInput {
-        initial_text,
         initial_configuration: Some(initial_configuration),
         ..Default::default()
     }) {

@@ -3,20 +3,20 @@ use GridLength::{Auto, Star};
 use HorizontalAlignment::Stretch;
 use VerticalAlignment::Center;
 use windows_reactor::*;
+mod detail_panel;
+mod speech_controls;
+use speech_controls::{AudioButton, AudioChecks};
 
 #[derive(Clone, Default)]
 pub struct WindowInput {
     pub settings_window: bool,
     pub tab: String,
     pub parent: Option<LocalSender<Message>>,
-    pub initial_text: String,
     pub initial_configuration: Option<(Settings, Vec<Translation>, Option<String>)>,
 }
 impl PartialEq for WindowInput {
     fn eq(&self, other: &Self) -> bool {
-        self.settings_window == other.settings_window
-            && self.tab == other.tab
-            && self.initial_text == other.initial_text
+        self.settings_window == other.settings_window && self.tab == other.tab
     }
 }
 #[derive(Clone)]
@@ -24,16 +24,23 @@ pub enum Message {
     Text(String),
     Translate,
     Debounced(u64),
+    AiProgress(u64, crate::ai::Progress),
     Finished(
         u64,
         Result<Translation, String>,
         Option<crate::dictionary::Entry>,
     ),
     ChineseDefinitionsReady(u64, Option<crate::dictionary::Entry>),
+    LocalWordDetails(u64, crate::word_details::WordDetails, bool),
+    WordDetailsReady(u64, crate::word_details::WordDetails, bool),
+    PlayExample(crate::word_details::Recording),
     Details(bool),
+    ProseExpanded(bool),
     PopupFrame(native::PopupFrame),
     Pronounce(crate::speech::Accent),
-    Pronounced(u64, Result<(), String>),
+    Pronounced(u64, u64, AudioButton, Result<(), String>),
+    VoiceChecked(u64, Option<crate::speech::Accent>),
+    RecordingChecked(u64, String, bool),
     LocalPhoneticReady(u64, String, String),
     PhoneticsReady(u64, String, Result<crate::speech::Phonetics, String>),
     ColorScheme(ColorScheme),
@@ -48,10 +55,14 @@ pub enum Message {
     InputFocusResult(u64, u8, bool),
     PopupDismissed(u64),
     PopupHidden(u64),
-    CaptureSelection,
-    SelectionCaptured(u64, Option<String>, bool),
+    CaptureSelection(crate::selection::CaptureRequest, bool),
+    SelectionCaptured(u64, crate::selection::Source, Option<String>, bool),
     Quit,
     Composition(bool),
+    ClearInput,
+    CopyResult,
+    CopyReset(u64),
+    ToggleStar,
     OpenSettings,
     SettingsClosed,
     Reload,
@@ -66,7 +77,6 @@ pub enum Message {
     AutoStart(bool),
     SetId(Provider, String),
     SetKey(Provider, String),
-    Region(String),
     AutoOffline(bool),
     DownloadModels,
     PauseModelDownload,
@@ -79,6 +89,7 @@ pub enum Message {
     Search(String),
     Restore(usize),
     Star(usize),
+    CopyHistory(usize),
     Warmed,
 }
 pub struct Translator {
@@ -87,22 +98,33 @@ pub struct Translator {
     settings_open: bool,
     tab: String,
     text: String,
+    direction: LanguageDirection,
     force_online_for_long_text: bool,
+    manual_provider: bool,
+    ai_preview: Option<crate::ai::Progress>,
+    ai_updates: std::sync::Arc<std::sync::Mutex<Option<crate::ai::Progress>>>,
     pending_provider: Option<Provider>,
     output: Option<Translation>,
     entry: Option<crate::dictionary::Entry>,
     pending_chinese_entry: Option<crate::dictionary::Entry>,
     definitions_task: Option<ComponentTask>,
+    word_details: crate::word_details::WordDetails,
+    word_details_task: Option<ComponentTask>,
+    word_details_complete: bool,
     details_open: bool,
+    prose_expanded: bool,
     popup_frame: Option<native::PopupFrame>,
     popup_details_reveal: f64,
     popup_details_from: f64,
     popup_committed_reveal: std::rc::Rc<std::cell::Cell<f64>>,
     popup_input_from: f64,
     popup_committed_input_height: std::rc::Rc<std::cell::Cell<f64>>,
+    popup_result_from: f64,
+    popup_committed_result_height: std::rc::Rc<std::cell::Cell<f64>>,
     /// Changes with every edit, so the native caret can be refreshed.
     input_revision: u64,
     input_compact: bool,
+    input_height: f64,
     provider_picker_open: bool,
     provider_picker_selected: Option<Provider>,
     provider_picker_revision: u64,
@@ -117,14 +139,18 @@ pub struct Translator {
     speech_task: Option<ComponentTask>,
     speech_revision: u64,
     speech_error: Option<String>,
+    audio_checks: AudioChecks,
     phonetics_word: String,
     local_phonetic: String,
     phonetics: Option<crate::speech::Phonetics>,
     phonetics_task: Option<ComponentTask>,
     selection_task: Option<ComponentTask>,
     selection_revision: u64,
+    copied_revision: Option<u64>,
+    copy_task: Option<ComponentTask>,
     model_download_status: crate::model_download::Status,
     model_download_watch: Option<ComponentTask>,
+    offline_ready: bool,
     status: String,
     error: bool,
     input: ElementRef<TextBox>,
@@ -224,12 +250,27 @@ fn display_senses(
 fn visual_lines(value: &str, font_size: f64, width: f64) -> usize {
     input_layout::estimate_lines(value, font_size, width)
 }
-fn dictionary_metadata(entry: &crate::dictionary::Entry) -> String {
-    if entry.parts_of_speech.is_empty() {
-        "词性未收录".into()
-    } else {
-        entry.parts_of_speech.join(" · ")
+fn wrapped_text_height(value: &str, font_size: f64, width: f64, line_height: f64) -> f64 {
+    let trimmed = value.trim_end_matches(['\r', '\n']);
+    if trimmed.is_empty() {
+        return line_height;
     }
+    if trimmed.chars().nth(1600).is_some() {
+        return visual_lines(trimmed, font_size, width) as f64 * line_height;
+    }
+    measure_wrapped_text_height(trimmed, font_size, width)
+        .map(|height| height.ceil())
+        .unwrap_or_else(|| visual_lines(trimmed, font_size, width) as f64 * line_height)
+}
+fn dictionary_metadata(entry: &crate::dictionary::Entry) -> String {
+    entry.parts_of_speech.join(" · ")
+}
+
+fn copy_text_to_clipboard(value: &str) -> bool {
+    !value.is_empty()
+        && arboard::Clipboard::new()
+            .and_then(|mut clipboard| clipboard.set_text(value.to_owned()))
+            .is_ok()
 }
 
 fn merge_chinese_entries(
@@ -258,11 +299,18 @@ fn at(view: impl Into<View>, row: i32, column: i32) -> View {
 const TRANSLATE: &str = "\u{E8C1}";
 const SETTINGS: &str = "\u{E713}";
 const HISTORY: &str = "\u{E81C}";
+const CLEAR: &str = "\u{E711}";
+const COPY: &str = "\u{E8C8}";
+const CHECK: &str = "\u{E73E}";
+const STAR_OUTLINE: &str = "\u{E734}";
+const STAR_FILLED: &str = "\u{E735}";
+const WARNING: &str = "\u{E783}";
 const POPUP_WIDTH: f64 = 480.0;
 const POPUP_CONTENT_WIDTH: f64 = POPUP_WIDTH - 32.0;
 const EDITOR_FONT_SIZE: f64 = input_layout::COMPACT_FONT;
 const INPUT_COMPACT_KEY: u64 = 1 << 4;
 const RESULT_COMPACT_KEY: u64 = 1 << 5;
+const PROSE_EXPANDED_KEY: u64 = 1 << 1;
 fn icon(path: &str) -> FontIcon {
     FontIcon::new().glyph(path)
 }
@@ -287,9 +335,10 @@ fn speaker_icon() -> View {
 }
 fn provider_icon(provider: Provider) -> Image {
     let data: &'static [u8] = match provider {
-        Provider::Tencent => include_bytes!("../assets/providers/tencent.png"),
+        Provider::Ai => include_bytes!("../assets/providers/zhipu.png"),
+        Provider::ArchivedTencent => include_bytes!("../assets/providers/tencent.png"),
         Provider::Baidu => include_bytes!("../assets/providers/baidu.png"),
-        Provider::Youdao => include_bytes!("../assets/providers/youdao.png"),
+        Provider::ArchivedYoudao => include_bytes!("../assets/providers/youdao.png"),
         Provider::DeepL => include_bytes!("../assets/providers/deepl.png"),
         Provider::Offline => include_bytes!("../assets/providers/local.png"),
         Provider::MyMemory => include_bytes!("../assets/providers/mymemory.png"),
@@ -301,14 +350,7 @@ fn provider_icon(provider: Provider) -> Image {
         .stretch(windows_reactor::Stretch::Uniform)
 }
 fn provider_configured(settings: &Settings, provider: Provider) -> bool {
-    !provider.needs_key()
-        || settings
-            .credentials
-            .get(provider.index())
-            .is_some_and(|credential| {
-                !credential.key.trim().is_empty()
-                    && (provider == Provider::DeepL || !credential.id.trim().is_empty())
-            })
+    crate::routing::has_credentials(settings, provider)
 }
 fn field(label: &str, control: impl Into<View>) -> View {
     StackPanel::new()
@@ -331,6 +373,35 @@ fn icon_button(path: &str, name: &str, message: Message, cx: &ViewContext<Transl
             Viewbox::new()
                 .width(16.0)
                 .height(16.0)
+                .stretch(windows_reactor::Stretch::Uniform)
+                .slot(ViewboxSlot::Child, icon(path)),
+        )
+        .tooltip(name)
+}
+fn mini_icon_button(
+    path: &str,
+    name: &str,
+    opacity: f64,
+    message: Message,
+    cx: &ViewContext<Translator>,
+) -> View {
+    Button::new()
+        .style(ButtonStyle::Subtle)
+        .width(28.0)
+        .height(28.0)
+        .min_width(0.0)
+        .min_height(28.0)
+        .padding(0.0)
+        .vertical_alignment(Center)
+        .horizontal_content_alignment(HorizontalAlignment::Center)
+        .vertical_content_alignment(Center)
+        .automation_name(name)
+        .on_click(cx.message(message))
+        .content(
+            Viewbox::new()
+                .width(13.0)
+                .height(13.0)
+                .opacity(opacity)
                 .stretch(windows_reactor::Stretch::Uniform)
                 .slot(ViewboxSlot::Child, icon(path)),
         )
@@ -410,6 +481,42 @@ fn theme(settings: &Settings) -> WindowTheme {
     }
 }
 impl Translator {
+    fn capture_selection(
+        &mut self,
+        cx: &ComponentContext<Self>,
+        request: crate::selection::CaptureRequest,
+        in_place: bool,
+    ) {
+        self.cancel_selection();
+        let revision = self.selection_revision;
+        self.selection_task = Some(cx.spawn_background(move |cancel| {
+            Message::SelectionCaptured(
+                revision,
+                request.source,
+                request.capture(&|| cancel.is_cancelled()),
+                in_place,
+            )
+        }));
+    }
+
+    fn resume_translation(&mut self, cx: &ComponentContext<Self>) {
+        if self.text.trim().is_empty() {
+            return;
+        }
+        if self
+            .output
+            .as_ref()
+            .is_none_or(|t| t.source != self.source_text().trim())
+        {
+            self.schedule(cx);
+        } else {
+            self.load_phonetics(cx);
+            if self.details_open || detail_panel::missing_senses(self.entry.as_ref()) {
+                self.load_word_details(cx);
+            }
+        }
+    }
+
     fn cancel_selection(&mut self) {
         self.selection_revision = self.selection_revision.wrapping_add(1);
         if let Some(task) = self.selection_task.take() {
@@ -434,6 +541,10 @@ impl Translator {
     }
 
     fn set_text(&mut self, text: String) {
+        self.manual_provider = false;
+        self.direction = self
+            .settings
+            .direction_for_input(&text, Some(self.direction));
         self.text = text;
         self.input_revision += 1;
         self.update_input_size();
@@ -447,10 +558,12 @@ impl Translator {
             return;
         }
         self.input_compact = input_layout::wants_compact(&self.text, &input_wrapped_lines);
+        self.input_height =
+            input_layout::height(&self.text, self.input_compact, &input_wrapped_lines);
     }
 
     fn input_height(&self) -> f64 {
-        input_layout::height(&self.text, self.input_compact, &input_wrapped_lines)
+        self.input_height
     }
 
     fn pronunciation_text(&self) -> Option<&str> {
@@ -465,6 +578,7 @@ impl Translator {
     }
 
     fn load_phonetics(&mut self, cx: &ComponentContext<Self>) {
+        self.check_voices(cx);
         let word = self
             .pronunciation_text()
             .filter(|text| crate::speech::supports_word_phonetics(text))
@@ -507,6 +621,9 @@ impl Translator {
             return View::empty();
         };
         if !crate::speech::supports_word_phonetics(pronunciation) {
+            let Some(accent) = self.audio_checks.reading_voice() else {
+                return View::empty();
+            };
             return Button::new()
                 .style(ButtonStyle::Subtle)
                 .width(32.0)
@@ -519,7 +636,7 @@ impl Translator {
                 .horizontal_content_alignment(HorizontalAlignment::Center)
                 .vertical_content_alignment(Center)
                 .automation_name("朗读")
-                .on_click(cx.message(Message::Pronounce(crate::speech::Accent::American)))
+                .on_click(cx.message(Message::Pronounce(accent)))
                 .content(speaker_icon())
                 .tooltip("朗读")
                 .into();
@@ -528,34 +645,12 @@ impl Translator {
             .phonetics
             .as_ref()
             .filter(|_| self.phonetics_word.eq_ignore_ascii_case(pronunciation));
-        let common_phonetic = if phonetics
-            .is_none_or(|value| value.british.is_empty() && value.american.is_empty())
-        {
-            let local = self
-                .phonetics_word
-                .eq_ignore_ascii_case(pronunciation)
-                .then_some(self.local_phonetic.as_str())
-                .filter(|value| !value.trim().is_empty());
-            local
-                .or_else(|| {
-                    self.entry
-                        .as_ref()
-                        .filter(|entry| {
-                            entry.direction == crate::dictionary::LookupDirection::EnglishToChinese
-                                && entry.word.eq_ignore_ascii_case(pronunciation)
-                        })
-                        .map(|entry| entry.phonetic.as_str())
-                })
-                .map(|value| value.trim().trim_matches('/').trim())
-                .filter(|value| !value.is_empty())
-        } else {
-            None
-        };
-        let accents = Grid::new()
-            .columns([Auto, Auto])
+        let common_phonetic = self.common_ipa(pronunciation, phonetics);
+        let accents = StackPanel::new()
+            .orientation(Orientation::Horizontal)
             .horizontal_alignment(HorizontalAlignment::Left)
             .vertical_alignment(Center)
-            .column_spacing(8.0)
+            .spacing(8.0)
             .keyed_children(
                 [
                     (crate::speech::Accent::British, "英", "英式发音"),
@@ -563,30 +658,40 @@ impl Translator {
                 ]
                 .into_iter()
                 .enumerate()
-                .map(|(index, (accent, label, name))| {
+                .filter_map(|(index, (accent, label, name))| {
                     let phonetic = phonetics.map_or("", |value| match accent {
                         crate::speech::Accent::British => value.british.as_str(),
                         crate::speech::Accent::American => value.american.as_str(),
                     });
                     let phonetic = phonetic.trim().trim_matches('/');
+                    let playable = self.audio_checks.has_voice(accent);
+                    if !playable && phonetic.is_empty() {
+                        return None;
+                    }
                     let phonetic = if phonetic.is_empty() {
                         String::new()
                     } else {
                         format!("/{phonetic}/")
                     };
-                    (
+                    Some((
                         index,
-                        at(
-                            Grid::new()
-                                .columns([Auto, Auto, Auto])
-                                .horizontal_alignment(HorizontalAlignment::Left)
-                                .vertical_alignment(Center)
-                                .column_spacing(4.0)
-                                .children((
-                                    text(label, 14.0)
-                                        .opacity(0.65)
-                                        .is_hit_test_visible(false)
-                                        .vertical_alignment(Center),
+                        Grid::new()
+                            .columns(vec![
+                                Auto;
+                                1 + usize::from(!phonetic.is_empty())
+                                    + usize::from(playable)
+                            ])
+                            .horizontal_alignment(HorizontalAlignment::Left)
+                            .vertical_alignment(Center)
+                            .column_spacing(4.0)
+                            .children((
+                                text(label, 14.0)
+                                    .opacity(0.65)
+                                    .is_hit_test_visible(false)
+                                    .vertical_alignment(Center),
+                                if phonetic.is_empty() {
+                                    View::empty()
+                                } else {
                                     text(&phonetic, 14.0)
                                         .max_width(88.0)
                                         .text_wrapping(TextWrapping::NoWrap)
@@ -595,7 +700,9 @@ impl Translator {
                                         .is_hit_test_visible(false)
                                         .vertical_alignment(Center)
                                         .grid_column(1)
-                                        .tooltip(&phonetic),
+                                        .tooltip(&phonetic)
+                                },
+                                if playable {
                                     Button::new()
                                         .style(ButtonStyle::Subtle)
                                         .width(28.0)
@@ -608,14 +715,14 @@ impl Translator {
                                         .vertical_content_alignment(Center)
                                         .automation_name(name)
                                         .on_click(cx.message(Message::Pronounce(accent)))
-                                        .grid_column(2)
+                                        .grid_column(if phonetic.is_empty() { 1 } else { 2 })
                                         .content(speaker_icon())
-                                        .tooltip(format!("{name} {phonetic}")),
-                                )),
-                            0,
-                            index as i32,
-                        ),
-                    )
+                                        .tooltip(format!("{name} {phonetic}"))
+                                } else {
+                                    View::empty()
+                                },
+                            )),
+                    ))
                 }),
             );
         Grid::new()
@@ -642,6 +749,15 @@ impl Translator {
     }
 
     fn invalidate(&mut self) {
+        self.audio_checks.cancel();
+        self.ai_preview = None;
+        self.copied_revision = None;
+        if let Some(task) = self.copy_task.take() {
+            task.cancel();
+        }
+        if let Some(task) = self.word_details_task.take() {
+            task.cancel();
+        }
         self.pending_chinese_entry = None;
         if let Some(task) = self.definitions_task.take() {
             task.cancel();
@@ -689,29 +805,35 @@ impl Translator {
             Message::Debounced(revision)
         }));
     }
-    fn language_indices(&self) -> (usize, usize) {
-        if self.settings.auto_pair {
-            if self.text.trim().is_empty() || detect(&self.text) == "zh" {
-                (1, 2)
-            } else {
-                (2, 1)
-            }
-        } else {
-            (
-                self.settings.from_index.min(LANGUAGES.len() - 1),
-                self.settings.to_index.clamp(1, LANGUAGES.len() - 1),
-            )
+    fn apply_language_settings(&mut self, settings: &Settings) -> bool {
+        if settings.auto_pair == self.settings.auto_pair
+            && settings.from_index == self.settings.from_index
+            && settings.to_index == self.settings.to_index
+        {
+            return false;
         }
+        let direction = settings.resolve_direction(&self.text);
+        let changed = direction != self.direction;
+        self.direction = direction;
+        changed
+    }
+
+    fn select_direction(&mut self, cx: &ComponentContext<Self>) {
+        self.direction = self.settings.selected_direction(&self.text);
+        self.save();
+        self.schedule(cx);
     }
     fn translate(&mut self, cx: &ComponentContext<Self>) {
-        if self.busy || self.text.trim().is_empty() {
-            return;
-        }
         if native::is_composing() {
             self.schedule(cx);
             return;
         }
-        self.update_input_size();
+        self.translate_committed_text(cx);
+    }
+    fn translate_committed_text(&mut self, cx: &ComponentContext<Self>) {
+        if self.busy || self.text.trim().is_empty() {
+            return;
+        }
         self.invalidate();
         self.busy = true;
         self.pending_provider = Some(
@@ -727,34 +849,46 @@ impl Translator {
         let text = self.source_text().into_owned();
         let settings = self.settings.clone();
         let force_online_for_long_text = self.force_online_for_long_text;
-        let (source, target) = self.language_indices();
-        let from = LANGUAGES[source].code.to_owned();
-        let to = LANGUAGES[target].code.to_owned();
-        if to == "en" && (from == "zh" || (from == "auto" && detect(&text) == "zh")) {
+        let manual_provider = self.manual_provider;
+        self.ai_updates = Default::default();
+        let updates = self.ai_updates.clone();
+        let direction = self.direction;
+        let (from, to) = (direction.from(), direction.to());
+        if from == "zh" && to == "en" {
             let query = text.clone();
+            let online = settings.provider != Provider::Offline;
             self.definitions_task = Some(cx.spawn_background(move |cancel| {
                 Message::ChineseDefinitionsReady(
                     revision,
-                    crate::chinese_dictionary::lookup(&query, &|| cancel.is_cancelled()),
+                    crate::chinese_dictionary::lookup(&query, online, &|| cancel.is_cancelled()),
                 )
             }));
         }
         self.task = Some(cx.spawn_background(move |cancel| {
-            let actual_from = if from == "auto" { detect(&text) } else { &from };
-            let entry = if actual_from == "en" && to == "zh" {
+            let entry = if from == "en" && to == "zh" {
                 crate::dictionary::lookup(&text)
-            } else if actual_from == "zh" && to == "en" {
+            } else if from == "zh" && to == "en" {
                 crate::dictionary::lookup_chinese(&text)
             } else {
                 None
             };
-            let result = if force_online_for_long_text {
-                api::translate_with_policy(text, from, to, settings, true, &|| {
-                    cancel.is_cancelled()
-                })
-            } else {
-                api::translate_cancellable(text, from, to, settings, &|| cancel.is_cancelled())
+            let options = api::RequestOptions {
+                force_online_for_long_text,
+                manual_provider,
+                dictionary_hit: entry.is_some(),
             };
+            let result = api::translate_streaming(
+                text,
+                direction,
+                settings,
+                options,
+                &|| cancel.is_cancelled(),
+                &|progress| {
+                    if !cancel.is_cancelled() {
+                        *updates.lock().unwrap() = Some(progress);
+                    }
+                },
+            );
             Message::Finished(revision, result, entry)
         }));
     }
@@ -930,7 +1064,7 @@ impl Translator {
     fn provider_choices(&self, selected: Provider, compact: bool, cx: &ViewContext<Self>) -> View {
         NavigationView::new()
             .width(if compact { 224.0 } else { 420.0 })
-            .height(if compact { 224.0 } else { 144.0 })
+            .height(if compact { 188.0 } else { 144.0 })
             .min_width(0.0)
             .min_height(0.0)
             .horizontal_alignment(HorizontalAlignment::Left)
@@ -970,7 +1104,7 @@ impl Translator {
                                 crate::model_download::Phase::Paused => "已暂停",
                                 crate::model_download::Phase::Cancelling => "正在取消",
                                 crate::model_download::Phase::Removing => "正在卸载",
-                                _ if offline::ready() => "已就绪",
+                                _ if self.offline_ready => "已就绪",
                                 _ => "未下载",
                             },
                             Provider::MyMemory => "免密钥试用",
@@ -1033,15 +1167,14 @@ impl Translator {
             let _ = self.input.request_focus();
         }
     }
-    fn open_settings(&mut self, cx: &ComponentContext<Self>) {
+    fn open_settings_tab(&mut self, tab: &str, cx: &ComponentContext<Self>) {
         if self.settings_open && native::activate_settings() {
             return;
         }
         self.settings_open = cx.open_window(View::component::<Self>(WindowInput {
             settings_window: true,
-            tab: "general".into(),
+            tab: tab.into(),
             parent: Some(cx.sender()),
-            initial_text: String::new(),
             initial_configuration: None,
         }));
     }
@@ -1090,20 +1223,17 @@ impl Translator {
             return;
         }
         self.popup_animation_revision = Some(revision);
-        let _ = self.popup_surface.request_slide_y(
-            native::popup_slide_distance(),
-            0.0,
-            0.0,
-            1.0,
-            280,
-            |result| {
+        let distance = native::popup_slide_distance();
+        let duration = native::popup_slide_duration_ms(native::POPUP_SHOW_BASE_MS, distance);
+        let _ = self
+            .popup_surface
+            .request_slide_y(distance, 0.0, 0.0, 1.0, duration, |result| {
                 storage::diagnostic(serde_json::json!({
                     "event":"popup_show_animation",
                     "completed":matches!(result, Ok(true)),
                     "cancelled":matches!(result, Ok(false)),
                 }));
-            },
-        );
+            });
     }
     fn popup(&self, cx: &mut ViewContext<Self>) -> View {
         cx.on_color_scheme(cx.callback(Message::ColorScheme));
@@ -1114,7 +1244,12 @@ impl Translator {
         } else {
             Color::argb(90, 0, 0, 0)
         };
-        let expanded = self.output.is_some();
+        let preview = match self.ai_preview.as_ref() {
+            Some(crate::ai::Progress::Thinking) => Some("正在思考…"),
+            Some(crate::ai::Progress::Writing(text)) => Some(text.as_str()),
+            _ => None,
+        };
+        let expanded = preview.is_some() || self.output.is_some();
         let dictionary_senses = self
             .output
             .as_ref()
@@ -1124,8 +1259,15 @@ impl Translator {
                     .map(|entry| display_senses(entry, &translation.target))
             })
             .unwrap_or_default();
-        let details_open = self.details_open && !dictionary_senses.is_empty();
-        let details_reveal = if dictionary_senses.is_empty() {
+        let detail_word = self
+            .output
+            .as_ref()
+            .and_then(|t| crate::word_details::direction(t, self.entry.is_some()));
+        let has_details = !dictionary_senses.is_empty()
+            || self.word_details.has_sections()
+            || (detail_word.is_some() && !self.word_details_complete);
+        let details_open = self.details_open && has_details;
+        let details_reveal = if !has_details {
             0.0
         } else {
             self.popup_details_reveal.clamp(0.0, 1.0)
@@ -1139,35 +1281,43 @@ impl Translator {
                     .chars()
                     .all(|c| c.is_ascii_alphabetic() || c == '-' || c == '\'')
         });
-        let dictionary_result = self.entry.is_some() || is_word;
+        let dictionary_result = self.entry.is_some() || is_word || detail_word.is_some();
         // Geometry and the native editor share the current input text.
         let compact_input = self.input_compact;
         let input_height = self.input_height();
         let fixed_height = 107.0 + input_height;
         let available_result = (480.0 - fixed_height).max(80.0);
-        let result_font = self.output.as_ref().map_or(23.0, |translation| {
-            if compact_input
-                || input_layout::wants_compact(&translation.target, &|value, font| {
-                    wrapped_text_lines(value, font, POPUP_CONTENT_WIDTH - 30.0)
-                })
-            {
-                15.0
-            } else {
-                23.0
-            }
-        });
+        let full_max_popup = native::popup_max_height().max(480.0);
+        let full_available_result = (full_max_popup - fixed_height).max(80.0);
+        let default_prose_result = (available_result * 1.5).min(full_available_result);
+        let prose_limit = if self.prose_expanded {
+            full_available_result
+        } else {
+            default_prose_result
+        };
+        let displayed_text = preview.or_else(|| self.output.as_ref().map(|t| t.target.as_str()));
+        let streaming_word = preview.is_some()
+            && !compact_input
+            && crate::routing::is_word(self.source_text().trim());
+        let result_font = if compact_input
+            || (preview.is_some() && !streaming_word)
+            || (preview.is_none()
+                && displayed_text.is_some_and(|target| {
+                    input_layout::wants_compact(target, &|value, font| {
+                        wrapped_text_lines(value, font, POPUP_CONTENT_WIDTH - 30.0)
+                    })
+                })) {
+            15.0
+        } else {
+            23.0
+        };
         let result_line_height = if result_font == 15.0 { 21.0 } else { 32.0 };
         let pronunciation = self.pronunciation_text();
-        let summary_width = POPUP_CONTENT_WIDTH - 58.0;
-        // Reserve both IPA cells before they load so a network response cannot
-        // push a word to another row. The word itself uses WinUI text metrics.
-        let pronunciation_width = pronunciation.map_or(0.0, |value| {
-            if crate::speech::supports_word_phonetics(value) {
-                284.0
-            } else {
-                32.0
-            }
-        });
+        let pronunciation_width =
+            pronunciation.map_or(0.0, |value| self.pronunciation_width(value));
+        let pronunciation = pronunciation.filter(|_| pronunciation_width > 0.0);
+        let actions_width = if has_details { 82.0 } else { 60.0 };
+        let summary_width = POPUP_CONTENT_WIDTH - 28.0 - 10.0 - actions_width;
         let target_metrics = self
             .output
             .as_ref()
@@ -1205,7 +1355,19 @@ impl Translator {
         } else {
             summary_width
         };
-        let speech_metrics = measure_text("Ag", 14.0);
+        thread_local! {
+            static SPEECH_METRICS: std::cell::Cell<Option<Option<TextMetrics>>> =
+                const { std::cell::Cell::new(None) };
+        }
+        let speech_metrics = SPEECH_METRICS.with(|cell| {
+            if let Some(cached) = cell.get() {
+                cached
+            } else {
+                let measured = measure_text("Ag", 14.0);
+                cell.set(Some(measured));
+                measured
+            }
+        });
         let speech_baseline = speech_metrics.map_or(20.0, |metrics| {
             metrics.baseline + (28.0 - metrics.height).max(0.0) / 2.0
         });
@@ -1216,7 +1378,7 @@ impl Translator {
         };
         let target_top = (-baseline_offset).max(0.0);
         let speech_top = baseline_offset.max(0.0);
-        let pronunciation_height = if stacked_pronunciation {
+        let pronunciation_height: f64 = if stacked_pronunciation {
             34.0
         } else if pronunciation.is_some() && !dictionary_result {
             40.0
@@ -1225,7 +1387,7 @@ impl Translator {
         };
         let result_notice = self.output.as_ref().and_then(|translation| {
             if translation.note.contains("后续内容未翻译") {
-                Some("在线仅翻译前5000字符，后续内容未翻译")
+                Some("在线仅翻译前 5000 字符，后续内容未翻译")
             } else if translation.note.contains("在线不可用，已使用本地翻译全文") {
                 Some("在线不可用，已使用本地翻译全文")
             } else if translation.note.contains("长文本已自动使用本地翻译") {
@@ -1241,17 +1403,44 @@ impl Translator {
             .entry
             .as_ref()
             .map(dictionary_metadata)
-            .filter(|value| !value.is_empty())
-            .or_else(|| is_word.then(|| "词性未收录".into()));
+            .filter(|value| !value.is_empty());
         let mut target_max_height = available_result;
         let mut details_height = 0.0;
         let mut details_viewport_height = 0.0;
-        let (result_height, content_result_height) = if let Some(translation) = &self.output {
+        let mut prose_overflows = false;
+        let prose_action_height = if preview.is_none() && !dictionary_result {
+            pronunciation_height.max(34.0)
+        } else {
+            pronunciation_height
+        };
+        let (result_height, content_result_height) = if let Some(draft) = preview {
+            let trimmed = draft.trim_end_matches(['\r', '\n']);
+            let text_height = if trimmed.is_empty() {
+                result_line_height
+            } else {
+                visual_lines(trimmed, result_font, POPUP_CONTENT_WIDTH - 40.0) as f64
+                    * result_line_height
+            };
+            let base = 30.0 + pronunciation_height + text_height;
+            prose_overflows = base > default_prose_result + 1.0;
+            let streaming_action_height = if self.prose_expanded || prose_overflows {
+                pronunciation_height.max(34.0)
+            } else {
+                pronunciation_height
+            };
+            let natural = 30.0 + streaming_action_height + text_height;
+            // Quantize streaming card growth to avoid per-token HWND resizes and
+            // Mica backdrop surface reallocations while AI output is arriving.
+            let step = 64.0;
+            let h = (natural.max(116.0) / step).ceil() * step;
+            let h = h.min(prose_limit);
+            (h, h)
+        } else if let Some(translation) = &self.output {
             if dictionary_result {
                 let metadata_height = metadata.as_ref().map_or(0.0, |value| {
-                    visual_lines(value, 14.0, POPUP_CONTENT_WIDTH - 56.0) as f64 * 20.0 + 6.0
+                    visual_lines(value, 12.0, POPUP_CONTENT_WIDTH - 56.0) as f64 * 18.0 + 6.0
                 });
-                let header_fixed = 28.0 + metadata_height + pronunciation_height;
+                let header_fixed = 30.0 + metadata_height + pronunciation_height;
                 let estimated_target =
                     (visual_lines(&translation.target, result_font, summary_target_width) as f64
                         * result_line_height)
@@ -1261,15 +1450,11 @@ impl Translator {
                                     + target_top,
                             )
                         } else {
-                            0.0
+                            28.0
                         });
                 // The header keeps one layout throughout expansion. Only its
                 // enclosing viewport reveals/crops the already arranged content.
-                let detail_reserve = if dictionary_senses.is_empty() {
-                    0.0
-                } else {
-                    72.0
-                };
+                let detail_reserve = if !has_details { 0.0 } else { 72.0 };
                 target_max_height = estimated_target.min(
                     (available_result - header_fixed - detail_reserve).max(result_line_height),
                 );
@@ -1282,41 +1467,57 @@ impl Translator {
                     })
                     .sum::<f64>()
                     + dictionary_senses.len().saturating_sub(1) as f64 * 12.0;
-                details_height =
-                    (meanings_height + 25.0).min((available_result - header_height).max(25.0));
-                details_viewport_height = (details_height - 25.0).max(0.0);
+                let extra_height = self.word_details_height(dictionary_senses.is_empty());
+                details_height = (meanings_height + extra_height + 28.0)
+                    .min((available_result - header_height).max(28.0));
+                details_viewport_height = (details_height - 28.0).max(0.0);
                 let target_height = header_height + if details_open { details_height } else { 0.0 };
                 let content_height =
                     header_height + if details_mounted { details_height } else { 0.0 };
                 (target_height, content_height)
             } else {
-                let word_metadata = if is_word { 26.0 } else { 0.0 };
-                let height = (30.0
+                let natural = 30.0
                     + notice_height
-                    + pronunciation_height
-                    + word_metadata
-                    + visual_lines(&translation.target, result_font, POPUP_CONTENT_WIDTH - 32.0)
-                        as f64
-                        * result_line_height)
-                    .min(available_result);
+                    + prose_action_height
+                    + wrapped_text_height(
+                        &translation.target,
+                        result_font,
+                        POPUP_CONTENT_WIDTH - 40.0,
+                        result_line_height,
+                    );
+                prose_overflows = natural > default_prose_result + 1.0;
+                let height = natural.min(prose_limit);
                 (height, height)
             }
         } else if self.error {
-            let height =
-                (visual_lines(&self.status, 12.0, POPUP_CONTENT_WIDTH - 12.0).min(4) as f64 * 18.0
-                    + 4.0)
-                    .min(available_result);
+            let retry_reserve = if self.text.trim().is_empty() {
+                44.0
+            } else {
+                110.0
+            };
+            let height = (30.0
+                + (visual_lines(&self.status, 13.0, POPUP_CONTENT_WIDTH - retry_reserve).min(4)
+                    as f64
+                    * 19.0)
+                    .max(28.0))
+            .min(available_result);
             (height, height)
         } else {
             (0.0, 0.0)
         };
         let natural_height = if expanded || self.error {
-            (fixed_height + result_height).clamp(172.0, 480.0)
+            (fixed_height + result_height).clamp(172.0, full_max_popup)
         } else {
-            fixed_height.max(172.0).min(480.0)
+            fixed_height.max(172.0).min(full_max_popup)
         };
         let height = natural_height;
+        let can_expand_prose = !dictionary_result && (self.prose_expanded || prose_overflows);
         let transition_key = u64::from(details_open)
+            | if self.prose_expanded {
+                PROSE_EXPANDED_KEY
+            } else {
+                0
+            }
             | (u64::from(expanded) << 2)
             | (u64::from(self.error) << 3)
             | if compact_input { INPUT_COMPACT_KEY } else { 0 }
@@ -1341,7 +1542,25 @@ impl Translator {
             self.popup_committed_input_height.get()
         }
         .min((frame_height - 107.0).max(0.0));
+        let result_visible = expanded || self.error;
         let frame_result_height = (frame_height - 107.0 - input_viewport_height).max(0.0);
+        let active_result_from = if self
+            .popup_frame
+            .is_some_and(|frame| !frame.finished && frame.transition_key == transition_key)
+        {
+            self.popup_result_from
+        } else {
+            self.popup_committed_result_height.get()
+        };
+        let prose_card_height = if !result_visible {
+            content_result_height
+        } else if active_result_from >= 40.0 {
+            let low = active_result_from.min(content_result_height);
+            let high = active_result_from.max(content_result_height);
+            frame_result_height.clamp(low, high)
+        } else {
+            content_result_height
+        };
         let details_reveal_height = details_height * details_reveal;
         cx.window_title("WinTranslater");
         cx.window_visuals(
@@ -1380,10 +1599,32 @@ impl Translator {
             }
             Err(_) => None,
         });
+        // Publish the newest cumulative delta at most once per display frame.
+        // Each request has its own slot, so late frames from a superseded stream cannot cross over.
+        let updates = self.ai_updates.clone();
+        let stream_revision = self.busy.then_some(self.revision);
+        let sender = cx.sender();
+        cx.use_effect("ai-stream", stream_revision, move || {
+            let revision = stream_revision?;
+            let clock = subscribe_rendering(move || {
+                let update = updates.lock().unwrap().take();
+                if let Some(progress) = update {
+                    let _ = sender.send(Message::AiProgress(revision, progress));
+                }
+            })
+            .ok()?;
+            Some(Box::new(move || drop(clock)))
+        });
         let frame = self.popup_frame;
         let reveal = self.popup_details_reveal;
         let committed_reveal = self.popup_committed_reveal.clone();
         let committed_input = self.popup_committed_input_height.clone();
+        let committed_result = self.popup_committed_result_height.clone();
+        let committed_result_height = if result_visible {
+            frame_result_height
+        } else {
+            0.0
+        };
         cx.use_effect(
             "popup-frame-commit",
             frame.map(|frame| frame.serial),
@@ -1394,6 +1635,7 @@ impl Translator {
                     native::commit_popup_frame(frame);
                     committed_reveal.set(reveal);
                     committed_input.set(input_viewport_height);
+                    committed_result.set(committed_result_height);
                 }
                 None
             },
@@ -1416,20 +1658,21 @@ impl Translator {
             });
             None
         });
-        let (from, to) = self.language_indices();
+        let (from, to) = self.direction.indices();
         let languages = Grid::new()
             .height(32.0)
-            .columns([Auto, Auto, Auto, Auto, Star(1.0)])
-            .column_spacing(8.0)
+            .columns([Auto, Auto, Auto, Auto, Star(1.0), Auto])
+            .column_spacing(6.0)
             .children((
                 Border::new()
-                    .width(32.0)
+                    .width(28.0)
                     .height(32.0)
                     .vertical_alignment(Center)
                     .content(
                         Viewbox::new()
-                            .width(20.0)
-                            .height(20.0)
+                            .width(18.0)
+                            .height(18.0)
+                            .opacity(0.85)
                             .stretch(windows_reactor::Stretch::Uniform)
                             .horizontal_alignment(HorizontalAlignment::Center)
                             .vertical_alignment(Center)
@@ -1438,7 +1681,7 @@ impl Translator {
                 ComboBox::new()
                     .items_source(LANGUAGES.iter().map(popup_language))
                     .selected_index(from)
-                    .width(108.0)
+                    .width(110.0)
                     .height(32.0)
                     .min_width(0.0)
                     .min_height(32.0)
@@ -1450,7 +1693,7 @@ impl Translator {
                 ComboBox::new()
                     .items_source(LANGUAGES.iter().skip(1).map(popup_language))
                     .selected_index(to - 1)
-                    .width(108.0)
+                    .width(110.0)
                     .height(32.0)
                     .min_width(0.0)
                     .min_height(32.0)
@@ -1458,6 +1701,15 @@ impl Translator {
                     .automation_name("目标语言")
                     .on_selection_changed(cx.callback(Message::Target))
                     .grid_column(3),
+                if self.text.is_empty() {
+                    View::empty()
+                } else {
+                    at(
+                        mini_icon_button(CLEAR, "清空输入", 0.65, Message::ClearInput, cx),
+                        0,
+                        5,
+                    )
+                },
             ));
         let input = TextBox::new()
             .element_ref(&self.input)
@@ -1522,209 +1774,367 @@ impl Translator {
             .horizontal_scroll_bar_visibility(ScrollBarVisibility::Disabled)
             .vertical_scroll_bar_visibility(ScrollBarVisibility::Disabled)
             .content(input);
-        let result: View = if let Some(translation) = &self.output {
-            if dictionary_result {
-                let has_details = !dictionary_senses.is_empty();
-                let details_label = if details_open {
-                    "收起词典释义"
+        let copied = self.copied_revision == Some(self.revision);
+        let copy_button = || {
+            mini_icon_button(
+                if copied { CHECK } else { COPY },
+                if copied {
+                    "已复制译文"
                 } else {
-                    "展开词典释义"
-                };
-                let chevron = if details_open { "\u{E70E}" } else { "\u{E70D}" };
-                // The card background and chevron open details; selectable
-                // translation text and each speaker keep their own hit targets.
-                let header_content = Grid::new()
-                    .rows(if stacked_pronunciation {
-                        vec![Auto, Auto, Auto]
-                    } else {
-                        vec![Auto, Auto]
-                    })
+                    "复制译文"
+                },
+                if copied { 0.9 } else { 0.65 },
+                Message::CopyResult,
+                cx,
+            )
+        };
+        let star_button = |starred: bool| {
+            mini_icon_button(
+                if starred { STAR_FILLED } else { STAR_OUTLINE },
+                if starred { "取消收藏" } else { "收藏" },
+                if starred { 0.9 } else { 0.65 },
+                Message::ToggleStar,
+                cx,
+            )
+        };
+        let expand_prose_button = || {
+            mini_icon_button(
+                if self.prose_expanded {
+                    "\u{E70E}"
+                } else {
+                    "\u{E70D}"
+                },
+                if self.prose_expanded {
+                    "收起译文"
+                } else {
+                    "展开全文"
+                },
+                0.7,
+                Message::ProseExpanded(!self.prose_expanded),
+                cx,
+            )
+        };
+        let result: View = if let Some(target) =
+            displayed_text.filter(|_| preview.is_some() || !dictionary_result)
+        {
+            let streaming = preview.is_some();
+            let (notice, speech) = if streaming {
+                (None, None)
+            } else {
+                (result_notice, pronunciation)
+            };
+            let show_actions = !streaming || can_expand_prose;
+            let target_block = text(target, displayed_result_font)
+                .shimmer(streaming.then_some(dark))
+                .is_text_selection_enabled(true);
+            let target_block = if !streaming && displayed_result_font > 18.0 {
+                target_block.font_weight(FontWeight::SEMI_BOLD)
+            } else {
+                target_block
+            };
+            let action_row = if !show_actions {
+                View::empty()
+            } else if streaming {
+                Grid::new()
+                    .height(28.0)
+                    .horizontal_alignment(HorizontalAlignment::Stretch)
                     .columns([Auto, Star(1.0), Auto])
-                    .row_spacing(6.0)
-                    .column_spacing(12.0)
-                    .margin(12.0)
+                    .children((View::empty(), at(expand_prose_button(), 0, 2)))
+                    .into()
+            } else {
+                let starred = self.output.as_ref().is_some_and(|t| t.starred);
+                Grid::new()
+                    .height(28.0)
+                    .horizontal_alignment(HorizontalAlignment::Stretch)
+                    .columns([Auto, Star(1.0), Auto])
                     .children((
-                        if let Some(value) = &metadata {
-                            text(value, 14.0)
-                                .opacity(0.64)
-                                .is_hit_test_visible(false)
-                                .grid_column_span(3)
-                                .into()
-                        } else {
-                            View::empty()
-                        },
-                        ScrollViewer::new()
-                            .max_width(summary_target_width)
-                            .max_height(target_max_height)
-                            .horizontal_alignment(HorizontalAlignment::Left)
-                            .vertical_alignment(VerticalAlignment::Top)
-                            .margin(Thickness::new(0.0, target_top, 0.0, 0.0))
-                            .horizontal_scroll_bar_visibility(ScrollBarVisibility::Disabled)
-                            .vertical_scroll_bar_visibility(ScrollBarVisibility::Disabled)
-                            .grid_row(1)
-                            .grid_column_span(if inline_pronunciation { 1 } else { 2 })
-                            .content(
-                                text(&translation.target, displayed_result_font)
-                                    .text_wrapping(TextWrapping::WrapWholeWords)
-                                    .is_text_selection_enabled(true),
-                            ),
-                        if dictionary_result && pronunciation.is_some() {
-                            Border::new()
-                                .horizontal_alignment(HorizontalAlignment::Left)
-                                .vertical_alignment(VerticalAlignment::Top)
-                                .margin(Thickness::new(0.0, speech_top, 0.0, 0.0))
-                                .grid_row(if inline_pronunciation { 1 } else { 2 })
-                                .grid_column(if inline_pronunciation { 1 } else { 0 })
-                                .grid_column_span(if inline_pronunciation { 1 } else { 2 })
-                                .content(self.pronunciation_controls(cx))
-                        } else {
-                            View::empty()
-                        },
-                        if has_details {
-                            icon(chevron)
-                                .opacity(0.6)
-                                .is_hit_test_visible(false)
-                                .vertical_alignment(Center)
-                                .grid_row(1)
-                                .grid_column(2)
-                                .into()
-                        } else {
-                            View::empty()
-                        },
-                    ));
-                let header = Grid::new().children((
+                        speech.map_or_else(View::empty, |_| self.pronunciation_controls(cx)),
+                        at(
+                            StackPanel::new()
+                                .orientation(Orientation::Horizontal)
+                                .spacing(4.0)
+                                .children((
+                                    star_button(starred),
+                                    copy_button(),
+                                    if can_expand_prose {
+                                        expand_prose_button()
+                                    } else {
+                                        View::empty()
+                                    },
+                                )),
+                            0,
+                            2,
+                        ),
+                    ))
+                    .into()
+            };
+            let mut card_rows = Vec::with_capacity(3);
+            let mut card_items: Vec<(&'static str, View)> = Vec::with_capacity(3);
+            if let Some(s) = notice {
+                card_rows.push(Auto);
+                card_items.push((
+                    "notice",
+                    text(s, 12.0)
+                        .opacity(0.7)
+                        .margin(Thickness::new(0.0, 0.0, 0.0, 6.0))
+                        .into(),
+                ));
+            }
+            let resizing_prose = self.popup_frame.is_some_and(|frame| !frame.finished);
+            let text_row = card_rows.len() as i32;
+            card_rows.push(Star(1.0));
+            card_items.push((
+                "text",
+                ScrollViewer::new()
+                    .horizontal_scroll_bar_visibility(ScrollBarVisibility::Disabled)
+                    .vertical_scroll_bar_visibility(if resizing_prose {
+                        ScrollBarVisibility::Hidden
+                    } else {
+                        ScrollBarVisibility::Auto
+                    })
+                    .grid_row(text_row)
+                    .content(
+                        Border::new()
+                            .padding(Thickness::new(0.0, 0.0, 10.0, 0.0))
+                            .content(target_block),
+                    )
+                    .into(),
+            ));
+            if show_actions {
+                let actions_row = card_rows.len() as i32;
+                card_rows.push(Auto);
+                card_items.push((
+                    "actions",
+                    Border::new()
+                        .margin(Thickness::new(0.0, 6.0, 0.0, 0.0))
+                        .horizontal_alignment(HorizontalAlignment::Stretch)
+                        .grid_row(actions_row)
+                        .content(action_row)
+                        .into(),
+                ));
+            }
+            self.card(
+                Grid::new()
+                    .height((prose_card_height - 30.0).max(0.0))
+                    .horizontal_alignment(HorizontalAlignment::Stretch)
+                    .rows(card_rows)
+                    .keyed_children(card_items),
+            )
+        } else if let Some(translation) = &self.output {
+            let details_label = if details_open {
+                "收起词典释义"
+            } else {
+                "展开词典释义"
+            };
+            let chevron = if details_open { "\u{E70E}" } else { "\u{E70D}" };
+            // The card background and chevron open details; selectable
+            // translation text and action buttons keep their own hit targets.
+            let mut rows = vec![Auto];
+            if metadata.is_some() {
+                rows.push(Auto);
+            }
+            if stacked_pronunciation {
+                rows.push(Auto);
+            }
+            let target_row = i32::from(metadata.is_some());
+            let speech_row = if inline_pronunciation {
+                target_row
+            } else {
+                target_row + 1
+            };
+            let target_view = text(&translation.target, displayed_result_font)
+                .text_wrapping(TextWrapping::WrapWholeWords)
+                .is_text_selection_enabled(true);
+            let target_view = if displayed_result_font > 18.0 {
+                target_view.font_weight(FontWeight::SEMI_BOLD)
+            } else {
+                target_view
+            };
+            let right_actions = StackPanel::new()
+                .orientation(Orientation::Horizontal)
+                .spacing(4.0)
+                .vertical_alignment(Center)
+                .children((
+                    copy_button(),
+                    star_button(translation.starred),
                     if has_details {
-                        Button::new()
-                            .style(ButtonStyle::Subtle)
-                            .min_width(0.0)
-                            .min_height(0.0)
-                            .horizontal_alignment(Stretch)
-                            .vertical_alignment(VerticalAlignment::Stretch)
-                            .horizontal_content_alignment(Stretch)
-                            .padding(0.0)
-                            .automation_name(details_label)
-                            .on_click(cx.message(Message::Details(!details_open)))
+                        icon(chevron)
+                            .opacity(0.6)
+                            .is_hit_test_visible(false)
+                            .vertical_alignment(Center)
+                            .margin(Thickness::new(2.0, 0.0, 0.0, 0.0))
                             .into()
                     } else {
                         View::empty()
                     },
-                    header_content,
                 ));
-                let details: View = if details_mounted {
-                    let senses = StackPanel::new().spacing(12.0).keyed_children(
-                        dictionary_senses.iter().enumerate().map(|(index, sense)| {
-                            (
-                                index,
-                                Grid::new()
-                                    .columns([GridLength::Pixel(60.0), Star(1.0)])
-                                    .column_spacing(8.0)
-                                    .children((
-                                        text(&sense.part_of_speech, 14.0).opacity(0.6),
-                                        text(&sense.definition, 15.0)
-                                            .is_text_selection_enabled(true)
-                                            .grid_column(1),
-                                    )),
-                            )
-                        }),
-                    );
-                    // Keep the body measured at its full size while revealing
-                    // only the viewport belonging to the current native frame.
+            let header_content = Grid::new()
+                .rows(rows)
+                .columns([Auto, Star(1.0), Auto])
+                .row_spacing(6.0)
+                .column_spacing(10.0)
+                .margin(14.0)
+                .children((
+                    if let Some(value) = &metadata {
+                        text(value, 12.0)
+                            .font_weight(FontWeight::SEMI_BOLD)
+                            .opacity(0.58)
+                            .is_hit_test_visible(false)
+                            .grid_column_span(3)
+                            .into()
+                    } else {
+                        View::empty()
+                    },
                     ScrollViewer::new()
-                        .height(details_reveal_height)
-                        .max_height(details_reveal_height)
+                        .max_width(summary_target_width)
+                        .max_height(target_max_height)
+                        .horizontal_alignment(HorizontalAlignment::Left)
+                        .vertical_alignment(VerticalAlignment::Top)
+                        .margin(Thickness::new(0.0, target_top, 0.0, 0.0))
                         .horizontal_scroll_bar_visibility(ScrollBarVisibility::Disabled)
                         .vertical_scroll_bar_visibility(ScrollBarVisibility::Disabled)
-                        .content(
-                            Border::new()
-                                .height(details_height)
-                                .vertical_alignment(VerticalAlignment::Top)
-                                .border_brush(ThemeBrush::CardStroke)
-                                .border_thickness(Thickness::new(0.0, 1.0, 0.0, 0.0))
-                                .padding(12.0)
-                                .content(
-                                    ScrollViewer::new()
-                                        .height(details_viewport_height)
-                                        .horizontal_scroll_bar_visibility(
-                                            ScrollBarVisibility::Disabled,
-                                        )
-                                        .vertical_scroll_bar_visibility(ScrollBarVisibility::Auto)
-                                        .content(
-                                            Border::new()
-                                                .padding(Thickness::new(0.0, 0.0, 10.0, 0.0))
-                                                .content(senses),
-                                        ),
-                                ),
-                        )
+                        .grid_row(target_row)
+                        .grid_column_span(if inline_pronunciation { 1 } else { 2 })
+                        .content(target_view),
+                    if dictionary_result && pronunciation.is_some() {
+                        Border::new()
+                            .horizontal_alignment(HorizontalAlignment::Left)
+                            .vertical_alignment(VerticalAlignment::Top)
+                            .margin(Thickness::new(0.0, speech_top, 0.0, 0.0))
+                            .grid_row(speech_row)
+                            .grid_column(if inline_pronunciation { 1 } else { 0 })
+                            .grid_column_span(if inline_pronunciation { 1 } else { 2 })
+                            .content(self.pronunciation_controls(cx))
+                    } else {
+                        View::empty()
+                    },
+                    at(right_actions, target_row, 2),
+                ));
+            let header = Grid::new().children((
+                if has_details {
+                    Button::new()
+                        .style(ButtonStyle::Subtle)
+                        .min_width(0.0)
+                        .min_height(0.0)
+                        .horizontal_alignment(Stretch)
+                        .vertical_alignment(VerticalAlignment::Stretch)
+                        .horizontal_content_alignment(Stretch)
+                        .padding(0.0)
+                        .automation_name(details_label)
+                        .on_click(cx.message(Message::Details(!details_open)))
+                        .into()
                 } else {
                     View::empty()
-                };
-                Border::new()
-                    .background(ThemeBrush::CardBackground)
-                    .border_brush(ThemeBrush::CardStroke)
-                    .border_thickness(1.0)
-                    .corner_radius(8.0)
-                    .max_height(content_result_height)
-                    .vertical_alignment(VerticalAlignment::Top)
+                },
+                header_content,
+            ));
+            let details: View = if details_mounted {
+                let senses = StackPanel::new().spacing(12.0).keyed_children(
+                    dictionary_senses.iter().enumerate().map(|(index, sense)| {
+                        (
+                            index,
+                            Grid::new()
+                                .columns([GridLength::Pixel(56.0), Star(1.0)])
+                                .column_spacing(8.0)
+                                .children((
+                                    text(&sense.part_of_speech, 13.0)
+                                        .font_weight(FontWeight::SEMI_BOLD)
+                                        .opacity(0.62)
+                                        .vertical_alignment(VerticalAlignment::Top),
+                                    text(&sense.definition, 15.0)
+                                        .is_text_selection_enabled(true)
+                                        .grid_column(1),
+                                )),
+                        )
+                    }),
+                );
+                // Keep the body measured at its full size while revealing
+                // only the viewport belonging to the current native frame.
+                ScrollViewer::new()
+                    .height(details_reveal_height)
+                    .max_height(details_reveal_height)
+                    .horizontal_scroll_bar_visibility(ScrollBarVisibility::Disabled)
+                    .vertical_scroll_bar_visibility(ScrollBarVisibility::Disabled)
                     .content(
-                        Grid::new()
-                            .rows([Auto, Auto])
-                            .children((header, at(details, 1, 0))),
+                        Border::new()
+                            .height(details_height)
+                            .vertical_alignment(VerticalAlignment::Top)
+                            .border_brush(ThemeBrush::CardStroke)
+                            .border_thickness(Thickness::new(0.0, 1.0, 0.0, 0.0))
+                            .padding(14.0)
+                            .content(
+                                ScrollViewer::new()
+                                    .height(details_viewport_height)
+                                    .horizontal_scroll_bar_visibility(ScrollBarVisibility::Disabled)
+                                    .vertical_scroll_bar_visibility(ScrollBarVisibility::Auto)
+                                    .content(
+                                        Border::new()
+                                            .padding(Thickness::new(0.0, 0.0, 10.0, 0.0))
+                                            .content(StackPanel::new().spacing(10.0).children((
+                                                if dictionary_senses.is_empty() {
+                                                    View::empty()
+                                                } else {
+                                                    senses
+                                                },
+                                                self.word_details_panel(
+                                                    cx,
+                                                    dictionary_senses.is_empty(),
+                                                ),
+                                            ))),
+                                    ),
+                            ),
                     )
             } else {
-                Border::new()
-                    .background(ThemeBrush::CardBackground)
-                    .border_brush(ThemeBrush::CardStroke)
-                    .border_thickness(1.0)
-                    .corner_radius(8.0)
-                    .padding(14.0)
-                    .max_height(content_result_height)
-                    .vertical_alignment(VerticalAlignment::Top)
-                    .content(
-                        StackPanel::new().spacing(6.0).children((
-                            if let Some(notice) = result_notice {
-                                text(notice, 12.0).opacity(0.75).into()
-                            } else {
-                                View::empty()
-                            },
-                            ScrollViewer::new()
-                                .max_height(
-                                    (content_result_height
-                                        - 30.0
-                                        - notice_height
-                                        - pronunciation_height)
-                                        .max(0.0),
-                                )
-                                .horizontal_scroll_bar_visibility(ScrollBarVisibility::Disabled)
-                                .vertical_scroll_bar_visibility(ScrollBarVisibility::Auto)
-                                .content(
-                                    StackPanel::new().spacing(6.0).children((
-                                        if is_word {
-                                            text("词性未收录", 14.0).opacity(0.64).into()
-                                        } else {
-                                            View::empty()
-                                        },
-                                        text(&translation.target, displayed_result_font)
-                                            .is_text_selection_enabled(true),
-                                    )),
-                                ),
-                            self.pronunciation_controls(cx),
-                        )),
-                    )
-            }
-        } else if self.error {
-            ScrollViewer::new()
+                View::empty()
+            };
+            Border::new()
+                .background(ThemeBrush::CardBackground)
+                .border_brush(ThemeBrush::CardStroke)
+                .border_thickness(1.0)
+                .corner_radius(8.0)
                 .max_height(content_result_height)
-                .horizontal_scroll_bar_visibility(ScrollBarVisibility::Disabled)
-                .vertical_scroll_bar_visibility(ScrollBarVisibility::Auto)
+                .vertical_alignment(VerticalAlignment::Top)
                 .content(
-                    text(&self.status, 12.0)
-                        .opacity(0.8)
-                        .margin(Thickness::new(6.0, 2.0, 6.0, 2.0)),
+                    Grid::new()
+                        .rows([Auto, Auto])
+                        .children((header, at(details, 1, 0))),
                 )
+        } else if self.error {
+            self.card(
+                Grid::new()
+                    .columns([Auto, Star(1.0), Auto])
+                    .column_spacing(8.0)
+                    .children((
+                        View::from(icon(WARNING).opacity(0.8).vertical_alignment(Center)),
+                        ScrollViewer::new()
+                            .max_height((content_result_height - 28.0).max(28.0))
+                            .horizontal_scroll_bar_visibility(ScrollBarVisibility::Disabled)
+                            .vertical_scroll_bar_visibility(ScrollBarVisibility::Auto)
+                            .grid_column(1)
+                            .vertical_alignment(Center)
+                            .content(text(&self.status, 13.0).opacity(0.85)),
+                        if self.text.trim().is_empty() {
+                            View::empty()
+                        } else {
+                            at(
+                                Button::new()
+                                    .style(ButtonStyle::Subtle)
+                                    .height(28.0)
+                                    .min_height(28.0)
+                                    .min_width(0.0)
+                                    .padding(Thickness::new(8.0, 0.0, 8.0, 0.0))
+                                    .vertical_alignment(Center)
+                                    .on_click(cx.message(Message::Translate))
+                                    .content(text("重试", 12.0)),
+                                0,
+                                2,
+                            )
+                        },
+                    )),
+            )
         } else {
             View::empty()
         };
-        let result_visible = expanded || self.error;
         let result_opacity = if result_visible {
             self.result_opacity
                 .get()
@@ -1737,12 +2147,18 @@ impl Translator {
             committed_opacity.set(result_opacity);
             None
         });
+        let frame_card_height =
+            if preview.is_some() || (!dictionary_result && self.output.is_some()) {
+                prose_card_height
+            } else {
+                content_result_height
+            };
         let result = if result_visible {
             View::keyed_fragment([(
                 "result",
                 Border::new()
                     .opacity(result_opacity)
-                    .height(content_result_height)
+                    .height(frame_card_height)
                     .vertical_alignment(VerticalAlignment::Top)
                     .content(result),
             )])
@@ -1763,7 +2179,11 @@ impl Translator {
                 format!(
                     "{}{}",
                     translation.provider.name(),
-                    if translation.note.contains("尚未配置") {
+                    if translation.note.starts_with("AI 翻译暂不可用") {
+                        " · AI 暂不可用"
+                    } else if translation.note.contains("已自动切换为") {
+                        " · 已自动切换"
+                    } else if translation.note.contains("尚未配置") {
                         " · 未配置密钥"
                     } else if translation.note.contains("网络") {
                         " · 网络不可用"
@@ -1823,25 +2243,43 @@ impl Translator {
                     let _ = closed.call(());
                 }),
             );
+        let footer_status: View = if let Some(error) = &self.speech_error {
+            muted("语音暂不可用")
+                .max_lines(1)
+                .vertical_alignment(Center)
+                .grid_column(1)
+                .tooltip(error)
+                .into()
+        } else if copied {
+            text("已复制到剪贴板", 12.0)
+                .opacity(0.78)
+                .max_lines(1)
+                .vertical_alignment(Center)
+                .grid_column(1)
+                .into()
+        } else if let Some(translation) = &self.output {
+            let meta = if translation.elapsed_ms == 0 && translation.note == "来自本次会话缓存"
+            {
+                "已缓存".to_owned()
+            } else {
+                format!("{} ms", translation.elapsed_ms)
+            };
+            text(meta, 11.5)
+                .opacity(0.45)
+                .max_lines(1)
+                .vertical_alignment(Center)
+                .grid_column(1)
+                .into()
+        } else {
+            View::empty()
+        };
         let footer = Grid::new()
             .columns([Auto, Star(1.0), Auto])
             .column_spacing(8.0)
             .children((
                 state,
-                if let Some(error) = &self.speech_error {
-                    muted("语音暂不可用")
-                        .max_lines(1)
-                        .vertical_alignment(Center)
-                        .grid_column(1)
-                        .tooltip(error)
-                } else {
-                    View::empty()
-                },
-                at(
-                    icon_button(SETTINGS, "设置", Message::OpenSettings, cx),
-                    0,
-                    2,
-                ),
+                footer_status,
+                at(icon_button(SETTINGS, "设置", Message::OpenSettings, cx), 0, 2),
             ));
         let surface = Border::new()
             .element_ref(&self.popup_surface)
@@ -1850,7 +2288,7 @@ impl Translator {
             .vertical_alignment(VerticalAlignment::Bottom)
             .padding(Thickness::new(16.0, 12.0, 16.0, 10.0))
             .on_pointer_pressed(cx.callback(|point: PointerEventInfo| {
-                if point.y < 8.0 {
+                if point.y < 12.0 {
                     Message::Drag
                 } else {
                     Message::Warmed
@@ -1878,18 +2316,12 @@ impl Translator {
         let provider = self.settings.provider;
         let credential = self.settings.credential();
         let credentials: View = if provider.needs_key() {
-            let id_label = match provider {
-                Provider::Tencent => "SecretId",
-                Provider::Baidu => "APP ID",
-                Provider::Youdao => "应用 ID",
-                _ => "账户标识",
-            };
             StackPanel::new().spacing(10.0).children((
-                if provider == Provider::DeepL {
+                if provider != Provider::Baidu {
                     View::empty()
                 } else {
                     field(
-                        id_label,
+                        "APP ID",
                         TextBox::new()
                             .text(credential.id)
                             .automation_name("API 标识")
@@ -1899,11 +2331,7 @@ impl Translator {
                     )
                 },
                 field(
-                    if provider == Provider::Tencent {
-                        "SecretKey"
-                    } else {
-                        "API 密钥"
-                    },
+                    "API 密钥",
                     PasswordBox::new()
                         .password(credential.key)
                         .automation_name("API 密钥")
@@ -1918,12 +2346,13 @@ impl Translator {
             muted("无需密钥，单次最多 450 字节").into()
         };
         let extra: View = match provider {
-            Provider::Tencent => field(
-                "地域",
-                TextBox::new()
-                    .text(&self.settings.region)
-                    .on_text_changed(cx.callback(Message::Region)),
-            ),
+            Provider::Ai => StackPanel::new().spacing(2.0).children((
+                text("智谱 Flash · 免费模型", 13.0),
+                HyperlinkButton::new()
+                    .navigate_uri("https://open.bigmodel.cn/usercenter/proj-mgmt/apikeys")
+                    .expect("valid HTTPS URL")
+                    .content("获取 API 密钥"),
+            )),
             Provider::DeepL => field(
                 "免费计划",
                 ComboBox::new()
@@ -1977,14 +2406,6 @@ impl Translator {
                             .unwrap_or_else(|| "—".to_owned());
                         let mut description =
                             format!("{period}已用 {used} / {} 字符", route.allowance_characters);
-                        if let Some(expires_at) = route.expires_at {
-                            description.push_str(&format!(
-                                " · 到期 {}",
-                                expires_at
-                                    .with_timezone(&chrono::Local)
-                                    .format("%Y-%m-%d %H:%M")
-                            ));
-                        }
                         if !note.is_empty() {
                             description.push_str(&format!(" · {note}"));
                         }
@@ -2053,7 +2474,7 @@ impl Translator {
             StackPanel::new().spacing(4.0).children((
                 text("在线路由", 12.0).opacity(0.75),
                 muted(order),
-                muted("免费额度不足时自动换服务"),
+                muted("整句优先使用 AI，免费额度不足时自动换服务"),
             )),
         ))
     }
@@ -2104,7 +2525,7 @@ impl Translator {
                     .children((
                         StackPanel::new().spacing(4.0).children((
                             text("自动使用离线翻译", 14.0),
-                            muted(if offline::ready() {
+                            muted(if self.offline_ready {
                                 "断网或未配置密钥时使用 · 中英模型已就绪"
                             } else {
                                 "在“翻译服务”页下载中英离线模型"
@@ -2139,6 +2560,12 @@ impl Translator {
     }
     fn history_view(&self, cx: &ViewContext<Self>) -> View {
         let query = self.query.to_lowercase();
+        fn lang_label(code: &str) -> &str {
+            LANGUAGES
+                .iter()
+                .find(|l| l.code == code)
+                .map_or(code, |l| popup_language(l))
+        }
         let entries: Vec<(usize, View)> = self
             .history
             .iter()
@@ -2151,9 +2578,17 @@ impl Translator {
                     i,
                     self.card(
                         StackPanel::new().spacing(8.0).children((
-                            muted(format!("{} · {}", t.created, t.provider.name())),
+                            muted(format!(
+                                "{} · {} · {} → {}",
+                                t.created,
+                                t.provider.name(),
+                                lang_label(&t.from),
+                                lang_label(&t.to)
+                            )),
                             text(&t.source, 14.0).max_lines(2),
-                            text(&t.target, 18.0).is_text_selection_enabled(true),
+                            text(&t.target, 18.0)
+                                .font_weight(FontWeight::SEMI_BOLD)
+                                .is_text_selection_enabled(true),
                             StackPanel::new()
                                 .orientation(Orientation::Horizontal)
                                 .spacing(8.0)
@@ -2161,6 +2596,9 @@ impl Translator {
                                     Button::new()
                                         .on_click(cx.message(Message::Restore(i)))
                                         .content("打开"),
+                                    Button::new()
+                                        .on_click(cx.message(Message::CopyHistory(i)))
+                                        .content("复制"),
                                     Button::new()
                                         .automation_name("收藏记录")
                                         .on_click(cx.message(Message::Star(i)))
@@ -2171,6 +2609,25 @@ impl Translator {
                 )
             })
             .collect();
+        let body: View = if entries.is_empty() {
+            muted(if self.history.is_empty() {
+                "暂无翻译记录"
+            } else {
+                "没有匹配的历史记录"
+            })
+            .margin(Thickness::new(4.0, 12.0, 4.0, 12.0))
+            .into()
+        } else {
+            ScrollViewer::new()
+                .horizontal_scroll_bar_visibility(ScrollBarVisibility::Disabled)
+                .vertical_scroll_bar_visibility(ScrollBarVisibility::Auto)
+                .content(
+                    Border::new()
+                        .padding(Thickness::new(0.0, 0.0, 12.0, 0.0))
+                        .content(StackPanel::new().spacing(8.0).keyed_children(entries)),
+                )
+                .into()
+        };
         Grid::new()
             .rows([Auto, Star(1.0)])
             .row_spacing(10.0)
@@ -2179,18 +2636,7 @@ impl Translator {
                     .text(&self.query)
                     .placeholder_text("搜索记录")
                     .on_text_changed(cx.callback(Message::Search)),
-                at(
-                    ScrollViewer::new()
-                        .horizontal_scroll_bar_visibility(ScrollBarVisibility::Disabled)
-                        .vertical_scroll_bar_visibility(ScrollBarVisibility::Auto)
-                        .content(
-                            Border::new()
-                                .padding(Thickness::new(0.0, 0.0, 12.0, 0.0))
-                                .content(StackPanel::new().spacing(8.0).keyed_children(entries)),
-                        ),
-                    1,
-                    0,
-                ),
+                at(body, 1, 0),
             ))
     }
     fn settings_view(&self, cx: &mut ViewContext<Self>) -> View {
@@ -2272,7 +2718,7 @@ impl Component for Translator {
     type Input = WindowInput;
     type Message = Message;
     fn create(input: &WindowInput, cx: &ComponentContext<Self>) -> Self {
-        let (mut settings, history, mut warning) = input
+        let (settings, history, mut warning) = input
             .initial_configuration
             .clone()
             .unwrap_or_else(storage::load);
@@ -2292,10 +2738,13 @@ impl Component for Translator {
                 .filter(|provider| provider_configured(&settings, *provider))
                 .collect::<Vec<_>>(),
         }));
-        if !input.settings_window && !input.initial_text.trim().is_empty() {
-            settings.follow_bilingual_input(&input.initial_text);
-            cx.spawn_background(|_| Message::Translate);
-        }
+        // The first hotkey already started capture. Mount the window while it runs;
+        // the initial-show effect owns this first reveal.
+        let startup_selection = if input.settings_window {
+            None
+        } else {
+            native::take_startup_selection_request()
+        };
         if !input.settings_window {
             let sender = cx.sender();
             native::install_handler(move |action| {
@@ -2304,7 +2753,9 @@ impl Component for Translator {
                     native::Action::PopupActivated(revision) => Message::PopupActivated(revision),
                     native::Action::PopupFocusReady(revision) => Message::PopupFocusReady(revision),
                     native::Action::PopupDismissed(revision) => Message::PopupDismissed(revision),
-                    native::Action::TranslateSelection => Message::CaptureSelection,
+                    native::Action::TranslateSelection(request, in_place) => {
+                        Message::CaptureSelection(request, in_place)
+                    }
                     native::Action::Settings => Message::OpenSettings,
                     native::Action::Quit => Message::Quit,
                     native::Action::CompositionStarted => Message::Composition(true),
@@ -2338,14 +2789,22 @@ impl Component for Translator {
             } else {
                 input.tab.clone()
             },
-            text: input.initial_text.clone(),
+            text: String::new(),
+            direction: settings.resolve_direction(""),
             force_online_for_long_text: false,
+            manual_provider: false,
+            ai_preview: None,
+            ai_updates: Default::default(),
             pending_provider: None,
             output: None,
             entry: None,
             pending_chinese_entry: None,
             definitions_task: None,
+            word_details: Default::default(),
+            word_details_task: None,
+            word_details_complete: false,
             details_open: false,
+            prose_expanded: false,
             popup_frame: None,
             popup_details_reveal: 0.0,
             popup_details_from: 0.0,
@@ -2354,9 +2813,11 @@ impl Component for Translator {
             popup_committed_input_height: std::rc::Rc::new(std::cell::Cell::new(
                 input_layout::MIN_HEIGHT,
             )),
+            popup_result_from: 0.0,
+            popup_committed_result_height: std::rc::Rc::new(std::cell::Cell::new(0.0)),
             input_revision: 0,
-            input_compact: !input.settings_window
-                && input_layout::wants_compact(&input.initial_text, &input_wrapped_lines),
+            input_compact: false,
+            input_height: input_layout::MIN_HEIGHT,
             provider_picker_open: false,
             provider_picker_selected: None,
             provider_picker_revision: 0,
@@ -2371,14 +2832,18 @@ impl Component for Translator {
             speech_task: None,
             speech_revision: 0,
             speech_error: None,
+            audio_checks: AudioChecks::default(),
             phonetics_word: String::new(),
             local_phonetic: String::new(),
             phonetics: None,
             phonetics_task: None,
             selection_task: None,
             selection_revision: 0,
+            copied_revision: None,
+            copy_task: None,
             model_download_status: crate::model_download::status(),
             model_download_watch: None,
+            offline_ready: offline::ready(),
             status: warning.clone().unwrap_or_default(),
             error: warning.is_some(),
             input: ElementRef::new(),
@@ -2387,6 +2852,9 @@ impl Component for Translator {
             result_opacity: std::rc::Rc::new(std::cell::Cell::new(0.0)),
             popup_animation_revision: None,
         };
+        if let Some(request) = startup_selection {
+            translator.capture_selection(cx, request, false);
+        }
         if input.settings_window && translator.model_download_status.phase.is_busy() {
             native::sync_model_download_taskbar_progress();
             translator.watch_model_download(cx);
@@ -2400,14 +2868,18 @@ impl Component for Translator {
                     self.cancel_selection();
                     self.cancel_speech();
                     self.set_text(value);
-                    let previously_followed_input = self.settings.auto_pair;
-                    self.settings.follow_bilingual_input(&self.text);
-                    if !previously_followed_input && self.settings.auto_pair {
-                        let _ = storage::save_settings(&self.settings);
-                    }
                     self.force_online_for_long_text = false;
                     self.pending_provider = None;
                     self.schedule(cx);
+                }
+            }
+            Message::AiProgress(revision, progress) if revision == self.revision && self.busy => {
+                if matches!(progress, crate::ai::Progress::Reset) {
+                    self.ai_preview = None;
+                    self.pending_provider = None;
+                } else {
+                    self.pending_provider = Some(Provider::Ai);
+                    self.ai_preview = Some(progress);
                 }
             }
             Message::Translate => self.translate(cx),
@@ -2421,6 +2893,7 @@ impl Component for Translator {
                     self.output = None;
                     self.entry = None;
                     self.details_open = false;
+                    self.prose_expanded = false;
                     self.error = false;
                     self.status.clear();
                 } else {
@@ -2428,7 +2901,43 @@ impl Component for Translator {
                     self.translate(cx);
                 }
             }
-            Message::Details(open) => self.details_open = open,
+            Message::Details(open) => {
+                self.details_open = open;
+                if open {
+                    self.check_recordings(cx);
+                    self.load_word_details(cx);
+                }
+            }
+            Message::ProseExpanded(open) => {
+                self.prose_expanded = open;
+            }
+            Message::LocalWordDetails(revision, data, refresh) if revision == self.revision => {
+                self.receive_local_details(cx, data, refresh);
+            }
+            Message::WordDetailsReady(revision, data, supplemented)
+                if revision == self.revision =>
+            {
+                self.receive_word_details(cx, data, supplemented);
+            }
+            Message::PlayExample(recording) => {
+                if !self.audio_checks.has_recording(&recording) {
+                    return;
+                }
+                self.cancel_speech();
+                let revision = self.speech_revision;
+                let query = self.revision;
+                let online = self.settings.provider != Provider::Offline;
+                self.speech_task = Some(cx.spawn_background(move |cancel| {
+                    Message::Pronounced(
+                        revision,
+                        query,
+                        AudioButton::Example(recording.url().to_owned()),
+                        crate::speech::play_recording(&recording, online, &|| {
+                            cancel.is_cancelled()
+                        }),
+                    )
+                }));
+            }
             Message::PopupFrame(frame) if native::popup_frame_is_current(frame) => {
                 if self
                     .popup_frame
@@ -2438,6 +2947,7 @@ impl Component for Translator {
                     // HWND, including when a newer request invalidated a frame.
                     self.popup_details_from = self.popup_committed_reveal.get();
                     self.popup_input_from = self.popup_committed_input_height.get();
+                    self.popup_result_from = self.popup_committed_result_height.get();
                 }
                 let target = if frame.transition_key & 1 != 0 {
                     1.0
@@ -2449,21 +2959,41 @@ impl Component for Translator {
                 self.popup_frame = Some(frame);
             }
             Message::Pronounce(accent) => {
+                if !self.audio_checks.has_voice(accent) {
+                    return;
+                }
                 let Some(text) = self.pronunciation_text().map(str::to_owned) else {
                     return;
                 };
                 self.cancel_speech();
                 let revision = self.speech_revision;
+                let query = self.revision;
+                let online = self.settings.provider != Provider::Offline;
                 self.speech_task = Some(cx.spawn_background(move |cancel| {
                     Message::Pronounced(
                         revision,
-                        crate::speech::pronounce(&text, accent, &|| cancel.is_cancelled()),
+                        query,
+                        AudioButton::Voice(accent),
+                        crate::speech::pronounce(&text, accent, online, &|| cancel.is_cancelled()),
                     )
                 }));
             }
-            Message::Pronounced(revision, result) if revision == self.speech_revision => {
+            Message::VoiceChecked(revision, Some(accent)) if revision == self.revision => {
+                self.audio_checks.voices.insert(accent);
+            }
+            Message::RecordingChecked(revision, url, available) if revision == self.revision => {
+                self.audio_checks.recordings.insert(url, available);
+            }
+            Message::Pronounced(revision, query, button, result)
+                if revision == self.speech_revision =>
+            {
                 self.speech_task = None;
-                self.speech_error = result.err();
+                if self.revision == query {
+                    self.speech_error = result.err();
+                    if self.speech_error.is_some() {
+                        self.audio_checks.failed(&button);
+                    }
+                }
             }
             Message::LocalPhoneticReady(revision, word, phonetic)
                 if revision == self.revision && word == self.phonetics_word =>
@@ -2472,8 +3002,9 @@ impl Component for Translator {
                 if !phonetic.trim().is_empty() {
                     self.local_phonetic = phonetic;
                 }
+                let online = self.settings.provider != Provider::Offline;
                 self.phonetics_task = Some(cx.spawn_background(move |cancel| {
-                    let result = crate::speech::phonetics(&word, &|| cancel.is_cancelled());
+                    let result = crate::speech::phonetics(&word, online, &|| cancel.is_cancelled());
                     Message::PhoneticsReady(revision, word, result)
                 }));
             }
@@ -2506,6 +3037,9 @@ impl Component for Translator {
                 });
             }
             Message::Finished(revision, result, entry) if revision == self.revision => {
+                self.ai_preview = None;
+                self.word_details = Default::default();
+                self.word_details_complete = false;
                 self.busy = false;
                 self.pending_provider = None;
                 self.task = None;
@@ -2519,6 +3053,7 @@ impl Component for Translator {
                             .is_none_or(|old| old.source != t.source)
                         {
                             self.details_open = false;
+                            self.prose_expanded = false;
                         }
                         t.starred = self
                             .history
@@ -2534,9 +3069,10 @@ impl Component for Translator {
                         self.history.truncate(100);
                         self.output = Some(t);
                         self.load_phonetics(cx);
-                        if let Err(e) = storage::save_history(&self.history) {
-                            self.status = format!("记录保存失败：{e}");
+                        if self.details_open || detail_panel::missing_senses(self.entry.as_ref()) {
+                            self.load_word_details(cx);
                         }
+                        storage::save_history_async(self.history.clone());
                     }
                     Err(e) => {
                         if let Some(task) = self.definitions_task.take() {
@@ -2545,6 +3081,7 @@ impl Component for Translator {
                         self.output = None;
                         self.entry = None;
                         self.details_open = false;
+                        self.prose_expanded = false;
                         self.error = true;
                         self.status = e;
                     }
@@ -2559,6 +3096,16 @@ impl Component for Translator {
                         .is_some_and(|output| output.source.trim() == self.source_text().trim())
                 {
                     self.entry = merge_chinese_entries(self.entry.take(), entry);
+                    if let Some(word) = self.output.as_ref().map(|t| t.source.trim())
+                        && let Some(ai) = self
+                            .word_details
+                            .entry(word, crate::dictionary::LookupDirection::ChineseToEnglish)
+                    {
+                        detail_panel::augment_entry(&mut self.entry, ai);
+                    }
+                    if self.details_open || detail_panel::missing_senses(self.entry.as_ref()) {
+                        self.load_word_details(cx);
+                    }
                 } else {
                     self.pending_chinese_entry = entry;
                 }
@@ -2577,28 +3124,15 @@ impl Component for Translator {
                 self.cancel_selection();
                 self.close_provider_picker();
                 native::show_popup();
-                if self
-                    .output
-                    .as_ref()
-                    .is_some_and(|t| t.source != self.source_text().trim())
-                    || (!self.text.trim().is_empty() && self.output.is_none())
-                {
-                    self.schedule(cx);
-                } else {
-                    // A lookup cancelled while hiding must restart even when
-                    // the translation itself is still current.
-                    self.load_phonetics(cx);
-                }
+                self.resume_translation(cx);
             }
             Message::PopupActivated(revision)
                 if native::popup_show_animation_is_current(revision) =>
             {
-                // Keep the first card invisible until ContentIsland is active;
-                // foreground HWND and logical TextBox focus alone are not enough.
+                // Reveal immediately for snappy hotkey response while ContentIsland focus settles.
+                self.reveal_popup(revision);
                 if native::popup_is_foreground() {
                     self.focus_popup_input(cx, revision, 0);
-                } else {
-                    self.reveal_popup(revision);
                 }
             }
             Message::PopupFocusReady(revision)
@@ -2622,12 +3156,12 @@ impl Component for Translator {
                 if focused && keyboard_focus {
                     self.repair_caret(cx, 0);
                     self.reveal_popup(revision);
-                } else if self.popup_animation_revision != Some(revision) && attempt < 6 {
+                } else if attempt < 6 {
                     if attempt >= 1 {
                         native::recover_popup_input_activation(revision);
                     }
                     cx.spawn_background(move |_| {
-                        std::thread::sleep(std::time::Duration::from_millis(40));
+                        std::thread::sleep(std::time::Duration::from_millis(12));
                         Message::FocusPopupInput(revision, attempt + 1)
                     });
                 } else {
@@ -2638,17 +3172,20 @@ impl Component for Translator {
             Message::PopupDismissed(revision)
                 if native::popup_hide_animation_is_current(revision) =>
             {
-                self.close_provider_picker();
                 self.cancel_selection();
+                self.close_provider_picker();
                 self.cancel_speech();
                 self.invalidate();
                 let sender = cx.sender();
+                let distance = native::popup_slide_distance();
+                let duration =
+                    native::popup_slide_duration_ms(native::POPUP_HIDE_BASE_MS, distance);
                 let accepted = self.popup_surface.request_slide_y(
                     0.0,
-                    native::popup_slide_distance(),
+                    distance,
                     1.0,
                     1.0,
-                    220,
+                    duration,
                     move |result| {
                         storage::diagnostic(serde_json::json!({
                             "event":"popup_hide_animation",
@@ -2667,43 +3204,37 @@ impl Component for Translator {
             Message::PopupHidden(revision) => {
                 native::complete_popup_hide(revision);
             }
-            Message::CaptureSelection => {
-                self.cancel_selection();
-                let revision = self.selection_revision;
-                let in_place = native::popup_is_foreground();
-                let request = crate::selection::CaptureRequest::new();
-                self.selection_task = Some(cx.spawn_background(move |cancel| {
-                    Message::SelectionCaptured(
-                        revision,
-                        request.and_then(|request| request.capture(&|| cancel.is_cancelled())),
-                        in_place,
-                    )
-                }));
+            Message::CaptureSelection(request, in_place) => {
+                if !request.source.allows_capture() {
+                    return;
+                }
+                self.capture_selection(cx, request, in_place);
+                if !in_place {
+                    self.close_provider_picker();
+                    native::show_popup();
+                }
             }
-            Message::SelectionCaptured(revision, selected, in_place)
+            Message::SelectionCaptured(revision, request, selected, in_place)
                 if revision == self.selection_revision =>
             {
                 self.selection_task = None;
-                if in_place && !native::popup_is_foreground() {
+                if !request.allows_capture() {
                     return;
                 }
-                if let Some(selected) = selected.filter(|value| !value.trim().is_empty()) {
-                    if self.text != selected {
-                        self.cancel_speech();
-                        self.invalidate();
-                        self.set_text(selected);
-                        self.update_input_size();
-                        self.settings.follow_bilingual_input(&self.text);
-                        self.force_online_for_long_text = false;
-                        self.pending_provider = None;
+                let Some(selected) = selected else {
+                    if !in_place {
+                        self.resume_translation(cx);
                     }
-                    if in_place {
-                        self.translate(cx);
-                    }
+                    return;
+                };
+                if self.text != selected {
+                    self.cancel_speech();
+                    self.invalidate();
+                    self.set_text(selected);
+                    self.force_online_for_long_text = false;
+                    self.pending_provider = None;
                 }
-                if !in_place {
-                    let _ = cx.sender().send(Message::Show);
-                }
+                self.translate_committed_text(cx);
             }
             Message::Quit => {
                 self.cancel_selection();
@@ -2717,29 +3248,97 @@ impl Component for Translator {
             }
             Message::Composition(active) => {
                 if active {
+                    self.cancel_selection();
                     self.invalidate();
                 } else {
                     self.schedule(cx);
                 }
             }
             Message::Drag => native::drag_popup(),
-            Message::OpenSettings => self.open_settings(cx),
+            Message::ClearInput => {
+                self.cancel_selection();
+                self.cancel_speech();
+                self.invalidate();
+                self.set_text(String::new());
+                self.output = None;
+                self.entry = None;
+                self.details_open = false;
+                self.prose_expanded = false;
+                self.error = false;
+                self.status.clear();
+                self.force_online_for_long_text = false;
+                self.pending_provider = None;
+                let _ = self.input.request_focus();
+            }
+            Message::CopyResult => {
+                if let Some(target) = self.output.as_ref().map(|t| t.target.clone())
+                    && copy_text_to_clipboard(&target)
+                {
+                    let revision = self.revision;
+                    self.copied_revision = Some(revision);
+                    if let Some(task) = self.copy_task.take() {
+                        task.cancel();
+                    }
+                    self.copy_task = Some(cx.spawn_background(move |cancel| {
+                        for _ in 0..15 {
+                            if cancel.is_cancelled() {
+                                return Message::Warmed;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(100));
+                        }
+                        Message::CopyReset(revision)
+                    }));
+                }
+            }
+            Message::CopyReset(revision) => {
+                if self.copied_revision == Some(revision) {
+                    self.copied_revision = None;
+                }
+                self.copy_task = None;
+            }
+            Message::ToggleStar => {
+                if let Some(t) = self.output.as_mut() {
+                    t.starred = !t.starred;
+                    for item in &mut self.history {
+                        if item.source == t.source && item.to == t.to {
+                            item.starred = t.starred;
+                        }
+                    }
+                    storage::save_history_async(self.history.clone());
+                }
+            }
+            Message::OpenSettings => {
+                self.offline_ready = offline::ready();
+                self.open_settings_tab("general", cx);
+            }
             Message::SettingsClosed => {
                 self.settings_open = false;
-                let (settings, _, warning) = storage::load();
+                self.offline_ready = offline::ready();
+                let (settings, history, warning) = storage::load();
+                let direction_changed = self.apply_language_settings(&settings);
                 self.settings = settings;
+                self.history = history;
                 self.settings_load_warning = warning;
+                if let Some(t) = self.output.as_mut() {
+                    t.starred = self
+                        .history
+                        .iter()
+                        .any(|old| old.source == t.source && old.to == t.to && old.starred);
+                }
+                if direction_changed {
+                    self.schedule(cx);
+                }
             }
             Message::Reload => {
+                self.offline_ready = offline::ready();
                 let (settings, _, warning) = storage::load();
                 self.settings_load_warning = warning;
-                let changed = settings.provider != self.settings.provider
+                let changed = self.apply_language_settings(&settings)
+                    || settings.provider != self.settings.provider
                     || settings.credentials != self.settings.credentials
-                    || settings.region != self.settings.region
                     || settings.deepl_free != self.settings.deepl_free
                     || settings.deepl_plan != self.settings.deepl_plan
-                    || settings.auto_offline != self.settings.auto_offline
-                    || settings.auto_pair != self.settings.auto_pair;
+                    || settings.auto_offline != self.settings.auto_offline;
                 self.settings = settings;
                 if changed {
                     self.schedule(cx);
@@ -2753,6 +3352,7 @@ impl Component for Translator {
             }
             Message::ProviderPicker(open) => {
                 if open {
+                    self.offline_ready = offline::ready();
                     // Read the shared user profile when opening the picker as well.
                     // Keep the last working credentials if a read fails mid-session.
                     let (settings, _, warning) = storage::load();
@@ -2808,13 +3408,14 @@ impl Component for Translator {
                         let _ = self.input.request_focus();
                     }
                     if changed || policy_changed || selected_from_picker {
+                        self.manual_provider = selected_from_picker;
                         self.pending_provider = Some(provider);
                         self.schedule(cx);
                     }
                 }
             }
             Message::Source(Some(i)) if i < LANGUAGES.len() => {
-                let (from, to) = self.language_indices();
+                let (from, to) = self.direction.indices();
                 if i != from {
                     self.settings.from_index = i;
                     self.settings.to_index = if i == to {
@@ -2826,36 +3427,38 @@ impl Component for Translator {
                     } else {
                         to
                     };
-                    self.settings.auto_pair = false;
-                    self.save();
-                    self.schedule(cx);
+                    self.select_direction(cx);
                 }
             }
             Message::Target(Some(i)) if i + 1 < LANGUAGES.len() => {
-                let (from, to) = self.language_indices();
+                let (from, to) = self.direction.indices();
                 if i + 1 != to {
                     self.settings.from_index = if i + 1 == from { to } else { from };
                     self.settings.to_index = i + 1;
-                    self.settings.auto_pair = false;
-                    self.save();
-                    self.schedule(cx);
+                    self.select_direction(cx);
                 }
             }
             Message::Swap => {
-                let (from, to) = self.language_indices();
+                let (from, to) = self.direction.indices();
                 self.settings.from_index = to;
                 self.settings.to_index = if from == 0 {
-                    if detect(&self.text) == "zh" { 1 } else { 2 }
+                    LANGUAGES
+                        .iter()
+                        .position(|l| l.code == self.direction.from())
+                        .filter(|&i| i > 0 && i != to)
+                        .unwrap_or(if to == 1 { 2 } else { 1 })
                 } else {
                     from
                 };
-                self.settings.auto_pair = false;
-                self.save();
-                self.schedule(cx);
+                self.select_direction(cx);
             }
             Message::AutoPair(value) => {
                 if self.settings.auto_pair != value {
                     self.settings.auto_pair = value;
+                    if value {
+                        self.settings.from_index = 1;
+                        self.settings.to_index = 2;
+                    }
                     self.save();
                 }
             }
@@ -2883,7 +3486,6 @@ impl Component for Translator {
                     c.key = key;
                 }
             }
-            Message::Region(region) => self.settings.region = region,
             Message::AutoOffline(value) => {
                 if self.settings.auto_offline != value {
                     self.settings.auto_offline = value;
@@ -2910,13 +3512,16 @@ impl Component for Translator {
             }
             Message::UninstallModels if self.settings_window => {
                 crate::model_download::uninstall();
+                self.offline_ready = offline::ready();
                 native::sync_model_download_taskbar_progress();
                 self.model_download_status = crate::model_download::status();
                 self.watch_model_download(cx);
             }
             Message::ModelsStatus(status) => {
                 self.model_download_status = status;
-                if self.model_download_status.phase.is_busy() {
+                if !self.model_download_status.phase.is_busy() {
+                    self.offline_ready = offline::ready();
+                } else {
                     self.watch_model_download(cx);
                 }
             }
@@ -2946,7 +3551,15 @@ impl Component for Translator {
             Message::Star(i) => {
                 if let Some(t) = self.history.get_mut(i) {
                     t.starred = !t.starred;
-                    let _ = storage::save_history(&self.history);
+                    storage::save_history_async(self.history.clone());
+                }
+            }
+            Message::CopyHistory(i) => {
+                if let Some(t) = self.history.get(i)
+                    && copy_text_to_clipboard(&t.target)
+                {
+                    self.status = "已复制译文".into();
+                    self.error = false;
                 }
             }
             _ => {}
@@ -2963,6 +3576,9 @@ impl Component for Translator {
 impl Drop for Translator {
     fn drop(&mut self) {
         self.cancel_selection();
+        if let Some(task) = self.copy_task.take() {
+            task.cancel();
+        }
         if let Some(watch) = self.model_download_watch.take() {
             watch.cancel();
         }
